@@ -1312,6 +1312,10 @@ sapshcut -system=QAS -client=200 -user=B -msghost=ms -group=TEST\r\n";
             uuid: None,
             sncop: None,
             snc_name: None,
+            client: None,
+            language: None,
+            source_file: None,
+            unresolved_reference: false,
         }
     }
 

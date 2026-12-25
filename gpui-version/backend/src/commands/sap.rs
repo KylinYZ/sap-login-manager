@@ -57,6 +57,7 @@ fn login_core(
 
         SapLoginParams {
             connection_id: cred.connection_id.clone(),
+            explicit_route: cred.config_id.is_some(),
             client: cred.client.clone(),
             username: cred.username.clone(),
             password,
@@ -77,6 +78,7 @@ fn login_core(
             post_login_action: cred.post_login_action.clone(),
             post_login_action_type: cred.post_login_action_type.clone(),
             custom_sap_path: s.settings.sap_logon_path.clone(),
+            bound_sap_gui_path: cred.sap_gui_path.clone(),
         }
     };
 
@@ -330,11 +332,220 @@ pub fn get_sap_connections_with_errors() -> CmdResult<(Vec<SapConnection>, Vec<S
     Ok(sap_parser::get_all_sap_connections_with_errors())
 }
 
+/// Convert a discovered service to a credential-free draft.
+pub fn landscape_draft(conn: &SapConnection) -> Credential {
+    Credential {
+        connection_id: conn.name.clone(),
+        client: conn.client.clone().unwrap_or_default(),
+        language: conn.language.clone().unwrap_or_else(|| "ZH".into()),
+        connection_type: conn
+            .connection_type
+            .clone()
+            .unwrap_or_else(|| "direct".into()),
+        system_id: conn.system_id.clone().unwrap_or_default(),
+        app_server: conn.server.clone().unwrap_or_default(),
+        system_number: conn.system_number.clone().unwrap_or_default(),
+        message_server: conn.message_server.clone().unwrap_or_default(),
+        message_server_port: conn.message_server_port.clone().unwrap_or_default(),
+        logon_group: conn
+            .logon_group
+            .clone()
+            .or_else(|| conn.group.clone())
+            .unwrap_or_default(),
+        saprouter: conn.saprouter.clone().unwrap_or_default(),
+        description: conn.description.clone().unwrap_or_default(),
+        display_name: Some(conn.name.clone()),
+        uuid: conn.uuid.clone().unwrap_or_default(),
+        snc_enabled: conn
+            .sncop
+            .as_deref()
+            .is_some_and(|s| s != "-1" && !s.is_empty()),
+        snc_name: conn.snc_name.clone().unwrap_or_default(),
+        snc_qop: conn.sncop.clone().filter(|s| s != "-1").unwrap_or_default(),
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+        ..Default::default()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct LandscapeEndpoint {
+    sid: String,
+    target: LandscapeTarget,
+    router: String,
+    snc_name: String,
+    snc_qop: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum LandscapeTarget {
+    Direct {
+        host: String,
+        instance: String,
+    },
+    LoadBalancing {
+        host: String,
+        port: String,
+        group: String,
+    },
+}
+
+impl From<&Credential> for LandscapeEndpoint {
+    fn from(credential: &Credential) -> Self {
+        let target = if credential.connection_type == "load_balancing" {
+            LandscapeTarget::LoadBalancing {
+                host: credential.message_server.trim().to_ascii_lowercase(),
+                port: credential.message_server_port.trim().to_owned(),
+                group: credential.logon_group.trim().to_owned(),
+            }
+        } else {
+            LandscapeTarget::Direct {
+                host: credential.app_server.trim().to_ascii_lowercase(),
+                instance: credential.system_number.trim().to_owned(),
+            }
+        };
+        Self {
+            sid: credential.system_id.trim().to_ascii_uppercase(),
+            target,
+            router: credential.saprouter.trim().to_owned(),
+            snc_name: credential.snc_name.trim().to_owned(),
+            snc_qop: credential.snc_enabled.then(|| credential.snc_qop.clone()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LandscapeRowKey {
+    uuid: String,
+    target: LandscapeEndpoint,
+    client: String,
+    unresolved_reference: bool,
+}
+
+pub fn landscape_row_key(conn: &SapConnection) -> LandscapeRowKey {
+    let draft = landscape_draft(conn);
+    LandscapeRowKey {
+        uuid: draft.uuid.trim().to_ascii_lowercase(),
+        target: LandscapeEndpoint::from(&draft),
+        client: draft.client,
+        unresolved_reference: conn.unresolved_reference,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LandscapeStatus {
+    New,
+    Existing,
+    Conflict { saved_target: String },
+    SourceConflict,
+    Incomplete,
+}
+
+pub fn landscape_target_summary(connection: &Credential) -> String {
+    if connection.connection_type == "load_balancing" {
+        format!(
+            "{}:{} · {}",
+            connection.message_server, connection.message_server_port, connection.logon_group
+        )
+    } else {
+        format!("{} · {}", connection.app_server, connection.system_number)
+    }
+}
+
+pub(super) fn validate_landscape_draft(draft: &Credential, saved: &[Credential]) -> CmdResult<()> {
+    let target = LandscapeEndpoint::from(draft);
+    if saved.iter().any(|entry| {
+        let either_missing_uuid = draft.uuid.is_empty() || entry.uuid.is_empty();
+        let same_uuid = !draft.uuid.is_empty() && draft.uuid.eq_ignore_ascii_case(&entry.uuid);
+        same_uuid
+            || (either_missing_uuid
+                && target == LandscapeEndpoint::from(entry)
+                && (draft.client.is_empty() || draft.client == entry.client))
+    }) {
+        return Err(CommandError::InvalidInput(
+            "该 SAP Logon 连接已添加或目标有冲突。请返回列表核对已保存的连接。".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn landscape_status(conn: &SapConnection, credentials: &[Credential]) -> LandscapeStatus {
+    let draft = landscape_draft(conn);
+    let target = LandscapeEndpoint::from(&draft);
+    let mut existing = false;
+    for saved in credentials {
+        let same_target = LandscapeEndpoint::from(saved) == target;
+        let same_uuid = !draft.uuid.is_empty() && draft.uuid.eq_ignore_ascii_case(&saved.uuid);
+        let same_client = draft.client.is_empty() || draft.client == saved.client;
+        if same_uuid && (!same_target || !same_client) {
+            return LandscapeStatus::Conflict {
+                saved_target: landscape_target_summary(saved),
+            };
+        }
+        existing |= same_target
+            && same_client
+            && (same_uuid || draft.uuid.is_empty() || saved.uuid.is_empty());
+    }
+    if existing {
+        return LandscapeStatus::Existing;
+    }
+    let has_target = match target.target {
+        LandscapeTarget::Direct { host, instance } => {
+            !host.is_empty() && instance.len() == 2 && instance.bytes().all(|b| b.is_ascii_digit())
+        }
+        LandscapeTarget::LoadBalancing { host, group, .. } => !host.is_empty() && !group.is_empty(),
+    };
+    let valid_client = draft.client.is_empty()
+        || (draft.client.len() == 3 && draft.client.bytes().all(|b| b.is_ascii_digit()));
+    if has_target && valid_client && !conn.unresolved_reference {
+        LandscapeStatus::New
+    } else {
+        LandscapeStatus::Incomplete
+    }
+}
+
+pub fn landscape_preview(
+    connections: &[SapConnection],
+    credentials: &[Credential],
+) -> std::collections::HashMap<LandscapeRowKey, LandscapeStatus> {
+    use std::collections::{HashMap, HashSet};
+    let keys: Vec<_> = connections.iter().map(landscape_row_key).collect();
+    let mut identities: HashMap<&str, &LandscapeRowKey> = HashMap::new();
+    let mut conflicts = HashSet::new();
+    for key in &keys {
+        if !key.uuid.is_empty()
+            && identities
+                .insert(&key.uuid, key)
+                .is_some_and(|first| first != key)
+        {
+            conflicts.insert(key.uuid.as_str());
+        }
+    }
+    connections
+        .iter()
+        .zip(keys.iter())
+        .map(|(connection, key)| {
+            let status = if conflicts.contains(key.uuid.as_str()) {
+                LandscapeStatus::SourceConflict
+            } else {
+                landscape_status(connection, credentials)
+            };
+            (key.clone(), status)
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LandscapeImportResult {
+    pub added: usize,
+    pub skipped: usize,
+}
+
 /// 将选中的 SAP 连接导入为凭据（按 Workspace 创建自建分组）
 pub fn import_sap_connections(
     store: &Mutex<StoreData>,
     connections: Vec<SapConnection>,
-) -> CmdResult<usize> {
+) -> CmdResult<LandscapeImportResult> {
     let mut guard = store.lock().map_err(poisoned)?;
     let mut s = guard.clone(); // 工作副本：持久化成功后才提交，避免内存/磁盘分叉
 
@@ -344,7 +555,7 @@ pub fn import_sap_connections(
             id: "group-default".to_string(),
         })?;
 
-    let mut imported = 0;
+    let mut result = LandscapeImportResult::default();
     let now = Utc::now();
 
     // 按 workspace_name 缓存已创建的分组 ID
@@ -352,10 +563,19 @@ pub fn import_sap_connections(
         std::collections::HashMap::new();
 
     for conn in connections {
-        // 跳过已存在的同名连接
-        let exists = s.credentials.iter().any(|c| c.connection_id == conn.name);
-        if exists {
-            continue;
+        match landscape_status(&conn, &s.credentials) {
+            LandscapeStatus::New => {}
+            LandscapeStatus::Existing => {
+                result.skipped += 1;
+                continue;
+            }
+            LandscapeStatus::Conflict { .. }
+            | LandscapeStatus::SourceConflict
+            | LandscapeStatus::Incomplete => {
+                return Err(CommandError::External(
+                    "所选连接的目标已变化或信息不完整，请重新读取并核对。".into(),
+                ));
+            }
         }
 
         // 确定目标分组：有 workspace_name 则创建/复用自建分组，否则用默认分组
@@ -398,67 +618,98 @@ pub fn import_sap_connections(
             default_group_id.clone()
         };
 
-        let cred = Credential {
-            id: Uuid::new_v4().to_string(),
-            connection_id: conn.name.clone(),
-            client: String::new(),
-            username: String::new(),
-            password: String::new(),
-            encrypted_password: String::new(),
-            language: "ZH".to_string(),
-            connection_type: conn
-                .connection_type
-                .clone()
-                .unwrap_or_else(|| "direct".to_string()),
-            system_id: conn.system_id.clone().unwrap_or_default(),
-            app_server: conn.server.clone().unwrap_or_default(),
-            system_number: conn.system_number.clone().unwrap_or_default(),
-            message_server: conn.message_server.clone().unwrap_or_default(),
-            message_server_port: conn.message_server_port.clone().unwrap_or_default(),
-            logon_group: conn
-                .logon_group
-                .clone()
-                .or(conn.group.clone())
-                .unwrap_or_default(),
-            saprouter: conn.saprouter.clone().unwrap_or_default(),
-            description: conn.description.clone().unwrap_or_default(),
-            post_login_action: None,
-            post_login_action_type: None,
-            script_path: None,
-            group_id: Some(group_id.clone()),
-            environment: String::new(),
-            login_count: 0,
-            last_login_at: None,
-            color_tag: String::new(),
-            is_favorite: false,
-            favorite_order: None,
-            display_name: Some(conn.name.clone()),
-            uuid: conn.uuid.clone().unwrap_or_default(),
-            // sncop 映射 SNC 配置（-1 表示未启用）
-            snc_enabled: conn
-                .sncop
-                .as_deref()
-                .map(|s| s != "-1" && !s.is_empty())
-                .unwrap_or(false),
-            snc_name: conn.snc_name.clone().unwrap_or_default(),
-            snc_qop: conn.sncop.clone().filter(|s| s != "-1").unwrap_or_default(),
-            snc_sso: false,
-            created_at: now,
-            updated_at: now,
-        };
+        let mut cred = landscape_draft(&conn);
+        cred.id = Uuid::new_v4().to_string();
+        cred.group_id = Some(group_id.clone());
 
         // 将凭据 ID 加入目标分组
         storage::add_credential_to_group(&mut s, &cred.id, &group_id)
             .map_err(CommandError::from)?;
 
         s.credentials.push(cred);
-        imported += 1;
+        result.added += 1;
     }
 
-    if imported > 0 {
+    if result.added > 0 {
         storage::save_store(&s)?;
         *guard = s; // 持久化成功，提交内存
     }
 
-    Ok(imported)
+    Ok(result)
+}
+
+#[cfg(test)]
+mod discovery_import_tests {
+    use super::*;
+
+    fn connection(uuid: &str, host: &str, client: Option<&str>) -> SapConnection {
+        serde_json::from_value(serde_json::json!({
+            "name": "同名示例系统", "uuid": uuid, "server": host,
+            "connection_type": "direct", "system_id": "DEV", "system_number": "00",
+            "client": client,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn draft_keeps_client_padding_and_never_reuses_credentials() {
+        let conn = connection("one", "one.example.invalid", Some("000"));
+        let draft = landscape_draft(&conn);
+        assert_eq!(draft.client, "000");
+        assert_eq!(draft.language, "ZH");
+        assert!(draft.username.is_empty());
+        assert!(draft.password.is_empty());
+        assert!(draft.encrypted_password.is_empty());
+        assert!(
+            landscape_draft(&connection("one", "one.example.invalid", None))
+                .client
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn matches_uuid_and_endpoint_without_merging_same_name_or_sid() {
+        let conn = connection("one", "one.example.invalid", Some("030"));
+        let saved = landscape_draft(&conn);
+        assert_eq!(
+            landscape_status(&conn, &[saved.clone()]),
+            LandscapeStatus::Existing
+        );
+        let distinct = connection("two", "one.example.invalid", Some("030"));
+        assert_eq!(
+            landscape_status(&distinct, &[saved.clone()]),
+            LandscapeStatus::New
+        );
+        let moved = connection("one", "two.example.invalid", Some("030"));
+        assert!(matches!(
+            landscape_status(&moved, &[saved.clone()]),
+            LandscapeStatus::Conflict { .. }
+        ));
+        let legacy = connection("", "one.example.invalid", Some("030"));
+        assert_eq!(
+            landscape_status(&legacy, &[saved.clone()]),
+            LandscapeStatus::Existing
+        );
+        let other_client = connection("one", "one.example.invalid", Some("000"));
+        assert!(matches!(
+            landscape_status(&other_client, &[saved]),
+            LandscapeStatus::Conflict { .. }
+        ));
+    }
+
+    #[test]
+    fn conflict_at_commit_leaves_previous_working_changes_unapplied() {
+        let existing = connection("one", "one.example.invalid", None);
+        let mut store = storage::create_empty_store();
+        store.credentials.push(landscape_draft(&existing));
+        let old_groups = store.groups.len();
+        let store = Mutex::new(store);
+        let first = connection("two", "two.example.invalid", None);
+        let conflict = connection("one", "different.example.invalid", None);
+        assert!(import_sap_connections(&store, vec![first, conflict]).is_err());
+        let saved = store.lock().unwrap();
+        assert_eq!(saved.credentials.len(), 1);
+        assert_eq!(saved.groups.len(), old_groups);
+        assert_eq!(saved.credentials[0].app_server, "one.example.invalid");
+    }
 }

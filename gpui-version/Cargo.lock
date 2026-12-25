@@ -6365,7 +6365,7 @@ dependencies = [
 
 [[package]]
 name = "sap-backend"
-version = "1.6.1"
+version = "1.7.0"
 dependencies = [
  "aes 0.9.3",
  "aes-gcm",
@@ -6393,7 +6393,7 @@ dependencies = [
 
 [[package]]
 name = "sap-login-manager-gpui"
-version = "1.6.1"
+version = "1.7.0"
 dependencies = [
  "arboard",
  "chrono",

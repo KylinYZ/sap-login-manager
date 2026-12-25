@@ -5,7 +5,7 @@
 //! - 事件桥接：tray-icon / global-hotkey 均通过 channel 投递事件，
 //!   这里用 150ms 轮询泵回 GPUI 主循环（与自动锁定同一 spawn_in + update_in 模式）
 //!
-//! 图标文件：复用 Tauri 版 tauri-version/src-tauri/icons/icon.ico，编译期内嵌，首次运行释放到 data/ 目录后加载。
+//! 托盘使用内嵌应用图标，运行时从数据目录加载。
 
 use std::time::Duration;
 
@@ -27,7 +27,7 @@ use crate::ui::main_page::MainPage;
 use crate::ui::SapApp;
 
 /// 内嵌应用图标（多尺寸 ico，托盘自动选用；与 build.rs 资源嵌入同源）
-const ICON_BYTES: &[u8] = include_bytes!("../icons/icon.ico");
+const ICON_BYTES: &[u8] = include_bytes!("../icons/login-manager-v2.ico");
 
 /// Windows 原生集成句柄（存 AppState 持有即生效；进程退出时自动清理）
 pub struct NativeIntegration {
@@ -241,16 +241,9 @@ fn poll_events(window: &mut Window, cx: &mut App) {
         match id.as_str() {
             "show" => show_main_window(window),
             "quit" => {
-                // v4 Consider #17：close_to_tray=true 时 on_window_should_close 被吞掉，
-                // 托盘「退出」是唯一彻底退出路径，必须同样保存窗口位置/尺寸
-                let bounds = window.bounds();
-                crate::window_state::save_window_bounds(
-                    f64::from(bounds.origin.x),
-                    f64::from(bounds.origin.y),
-                    f64::from(bounds.size.width),
-                    f64::from(bounds.size.height),
-                );
-                cx.quit();
+                // 先唤回托盘窗口，让未保存确认能够显示。
+                show_main_window(window);
+                crate::exit_window(window, cx);
             }
             _ => {}
         }

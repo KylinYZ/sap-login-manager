@@ -8,7 +8,7 @@
 //! 布局：根节点 absolute().inset_0() 锚定面板容器（绕过 Entity 边界高度链断裂），
 //! 页签/页脚固定、内容卡片内部滚动 → 小窗口下底栏按钮不会被挤出可视区。
 
-use super::i18n::{t, tf};
+use super::i18n::t;
 use super::MasterSecret;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -16,8 +16,8 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
-    button::{Button, ButtonVariants as _},
-    h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _, WindowExt as _,
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
+    h_flex, v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -30,7 +30,7 @@ use crate::state::AppState;
 use super::main_page::MainPage;
 
 /// 页签（id，显示名运行时经 i18n 翻译）
-const TABS: [&str; 3] = ["conn", "cred", "snc"];
+const TABS: [&str; 3] = ["cred", "conn", "snc"];
 
 /// 语言选项（仅中英日）代码
 /// 凭据表单与批量设置弹层共用（main_page.rs 引用）
@@ -45,8 +45,8 @@ const SNC_QOP_VALUES: [&str; 5] = ["1", "2", "3", "8", "9"];
 
 fn tab_label(id: &str) -> &'static str {
     match id {
-        "conn" => t("连接"),
-        "cred" => t("凭据"),
+        "conn" => t("高级设置"),
+        "cred" => t("登录账号"),
         _ => "SNC",
     }
 }
@@ -93,12 +93,18 @@ fn new_input(window: &mut Window, cx: &mut App, v: &str, ph: &str) -> Entity<Inp
 
 pub struct CredentialForm {
     editing_id: Option<String>,
+    service_uuid: String,
+    landscape_draft: bool,
+    has_saved_password: bool,
+    saving: bool,
     /// 主密码（面板销毁时内存清零）
     /// 受保护的主密码副本（析构自动清零）
     master_password: MasterSecret,
     weak_main: WeakEntity<MainPage>,
 
     active_tab: &'static str,
+    sap_gui_path: Option<String>,
+    detected_gui_path: Option<String>,
     /// 字段级校验错误（2026-09-29 审计④：内联红字替代纯 toast），key = 字段标识
     field_errors: std::collections::HashMap<&'static str, String>,
     /// 脏标记（2026-09-29 审计 P0-2）：任何输入/选择改动置位，取消/Esc 时用于确认
@@ -130,6 +136,7 @@ pub struct CredentialForm {
     app_server: Entity<InputState>,
     system_number: Entity<InputState>,
     message_server: Entity<InputState>,
+    message_server_port: String,
     logon_group: Entity<InputState>,
     saprouter: Entity<InputState>,
     description: Entity<InputState>,
@@ -173,9 +180,15 @@ impl CredentialForm {
 
         Self {
             editing_id,
+            service_uuid: e.uuid.clone(),
+            landscape_draft: false,
+            has_saved_password: !e.encrypted_password.is_empty(),
+            saving: false,
             master_password,
             weak_main,
-            active_tab: "conn",
+            active_tab: "cred",
+            sap_gui_path: e.sap_gui_path.clone(),
+            detected_gui_path: sap_backend::sap_automation::detected_gui_launcher(),
             field_errors: std::collections::HashMap::new(),
             dirty: false,
             subscriptions_done: false,
@@ -215,7 +228,7 @@ impl CredentialForm {
             // 编辑时密码留空 = 不修改（masked 为 builder 方法，需在创建时设置；
             // 眼睛开关 mask_toggle 挂在渲染的 Input 上）
             password: {
-                let ph = if is_edit {
+                let ph = if !e.encrypted_password.is_empty() {
                     t("留空保持不变")
                 } else {
                     t("密码")
@@ -225,6 +238,7 @@ impl CredentialForm {
             app_server: new_input(window, cx, &e.app_server, t("应用服务器地址")),
             system_number: new_input(window, cx, &e.system_number, t("如 00")),
             message_server: new_input(window, cx, &e.message_server, t("消息服务器地址")),
+            message_server_port: e.message_server_port,
             logon_group: new_input(window, cx, &e.logon_group, t("登录组")),
             saprouter: new_input(window, cx, &e.saprouter, t("如 /H/1.2.3.4/H/")),
             description: new_input(window, cx, &e.description, t("备注描述")),
@@ -244,54 +258,70 @@ impl CredentialForm {
         s.read(cx).value().trim().to_string()
     }
 
-    /// 请求关闭表单：有未保存修改时弹确认，无修改直接关闭（审计 P0-2）
-    fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dirty {
-            window.open_dialog(cx, |dialog, _, _| {
-                dialog
-                    .title(t("放弃修改？"))
-                    .min_w(px(340.))
-                    .content(|content, _, _cx| {
-                        content.child(
-                            v_flex()
-                                .gap_3()
-                                .pb_2()
-                                .child(
-                                    div()
-                                        .text_size(px(super::tokens::TS_BASE))
-                                        .child(t("有未保存的修改，确定放弃并返回主界面吗？")),
-                                )
-                                .child(
-                                    h_flex()
-                                        .justify_end()
-                                        .gap_2()
-                                        .child(
-                                            Button::new("discard-keep")
-                                                .label(t("继续编辑"))
-                                                .on_click(|_, window, cx| {
-                                                    window.close_dialog(cx);
-                                                }),
-                                        )
-                                        .child(
-                                            Button::new("discard-confirm")
-                                                .primary()
-                                                .label(t("放弃修改"))
-                                                .on_click(|_, window, cx| {
-                                                    window.close_dialog(cx);
-                                                    if let Some(app) = AppState::global(cx)
-                                                        .weak_app
-                                                        .clone()
-                                                        .and_then(|w| w.upgrade())
-                                                    {
-                                                        app.update(cx, |app, cx| {
-                                                            app.close_panel_impl(cx);
-                                                        });
-                                                    }
-                                                }),
-                                        ),
-                                ),
-                        )
-                    })
+    pub(super) fn mark_landscape_draft(&mut self) {
+        self.landscape_draft = true;
+    }
+
+    pub(super) fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub(super) fn is_saving(&self) -> bool {
+        self.saving
+    }
+
+    pub(super) fn confirm_discard(
+        window: &mut Window,
+        cx: &mut App,
+        on_discard: impl Fn(&mut Window, &mut App) + 'static,
+    ) {
+        let on_discard = std::rc::Rc::new(on_discard);
+        window.open_dialog(cx, move |dialog, _, _| {
+            let on_discard = on_discard.clone();
+            dialog
+                .title(t("放弃修改？"))
+                .min_w(px(340.))
+                .content(move |content, _, _| {
+                    let on_discard = on_discard.clone();
+                    content.child(
+                        v_flex()
+                            .gap_3()
+                            .pb_2()
+                            .child(div().child(t("有未保存的修改。离开后，本次输入将丢失。")))
+                            .child(
+                                h_flex()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("discard-keep")
+                                            .label(t("继续编辑"))
+                                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                                    )
+                                    .child(
+                                        Button::new("discard-confirm")
+                                            .danger()
+                                            .label(t("放弃修改"))
+                                            .on_click(move |_, window, cx| {
+                                                window.close_dialog(cx);
+                                                on_discard(window, cx);
+                                            }),
+                                    ),
+                            ),
+                    )
+                })
+        });
+    }
+
+    pub(super) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving || window.has_active_dialog(cx) {
+            return;
+        }
+        if self.is_dirty() {
+            let form = cx.entity().downgrade();
+            Self::confirm_discard(window, cx, move |_, cx| {
+                if let Some(form) = form.upgrade() {
+                    form.update(cx, |form, cx| form.close_panel_now(cx));
+                }
             });
         } else {
             self.close_panel_now(cx);
@@ -312,11 +342,12 @@ impl CredentialForm {
     /// 收集表单为 Credential
     fn collect(&self, cx: &App) -> Credential {
         Credential {
+            config_id: None,
             id: self.editing_id.clone().unwrap_or_default(),
             connection_id: self.val(&self.connection_id, cx),
             client: self.val(&self.client, cx),
             username: self.val(&self.username, cx),
-            password: self.val(&self.password, cx),
+            password: self.password.read(cx).value().to_string(),
             encrypted_password: String::new(),
             language: self.language.clone(),
             connection_type: self.connection_type.clone(),
@@ -324,7 +355,7 @@ impl CredentialForm {
             app_server: self.val(&self.app_server, cx),
             system_number: self.val(&self.system_number, cx),
             message_server: self.val(&self.message_server, cx),
-            message_server_port: String::new(),
+            message_server_port: self.message_server_port.clone(),
             logon_group: self.val(&self.logon_group, cx),
             saprouter: self.val(&self.saprouter, cx),
             description: self.val(&self.description, cx),
@@ -352,7 +383,8 @@ impl CredentialForm {
                 let v = self.val(&self.display_name, cx);
                 Some(v).filter(|v| !v.is_empty())
             },
-            uuid: String::new(),
+            sap_gui_path: self.sap_gui_path.clone(),
+            uuid: self.service_uuid.clone(),
             snc_enabled: self.snc_enabled,
             snc_name: self.val(&self.snc_name, cx),
             snc_qop: self.snc_qop.clone(),
@@ -362,102 +394,147 @@ impl CredentialForm {
         }
     }
 
-    /// 保存（校验 → add/update → 关闭弹窗 → 刷新列表）
-    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let form = self.collect(cx);
-
-        // 必填校验（与 Tauri 版一致）；错误落到字段级内联红字（审计④），
-        // 不再整包塞进 toast——错误就在出错字段下方看得见
-        let mut field_errors: Vec<(&'static str, String)> = Vec::new();
-        // 跳转到第一个错误所在页签（get_or_insert 保留首次赋值，
-        // 避免被后续错误覆盖导致首个红字不可见）
-        let mut jump_tab: Option<&'static str> = None;
-        if form.system_id.is_empty() {
-            field_errors.push(("system_id", t("系统标识必填").into()));
-            jump_tab.get_or_insert("conn");
+    fn save(&mut self, login_after_save: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving || window.has_active_dialog(cx) {
+            return;
         }
-        if form.client.is_empty() {
-            field_errors.push(("client", t("客户端必填").into()));
-            jump_tab.get_or_insert("cred");
+        let mut form = self.collect(cx);
+        if form.connection_id.is_empty() {
+            form.connection_id = form.system_id.clone();
+        }
+        let mut errors = Vec::new();
+        if !valid_client(&form.client) {
+            errors.push(("client", "cred", t("集团必须是三位数字，例如 030。")));
+        }
+        if login_after_save && form.username.is_empty() {
+            errors.push(("username", "cred", t("用户名必填")));
+        } else if form.snc_enabled && form.username.is_empty() {
+            errors.push(("username", "cred", t("SNC 账户必填")));
+        }
+        if login_after_save
+            && !(form.snc_enabled && form.snc_sso)
+            && !self.has_saved_password
+            && form.password.is_empty()
+        {
+            errors.push(("password", "cred", t("请填写 SAP 登录密码。")));
         }
         if form.language.is_empty() {
-            field_errors.push(("language", t("语言必填").into()));
-            jump_tab.get_or_insert("cred");
+            errors.push(("language", "cred", t("语言必填")));
+        }
+        if form.system_id.is_empty() {
+            errors.push(("system_id", "conn", t("系统标识必填")));
         }
         if form.connection_type == "direct" {
             if form.app_server.is_empty() {
-                field_errors.push(("app_server", t("应用服务器必填").into()));
-                jump_tab.get_or_insert("conn");
+                errors.push(("app_server", "conn", t("应用服务器必填")));
             }
             if form.system_number.is_empty() {
-                field_errors.push(("system_number", t("实例编号必填").into()));
-                jump_tab.get_or_insert("conn");
+                errors.push(("system_number", "conn", t("实例编号必填")));
             }
         } else {
             if form.message_server.is_empty() {
-                field_errors.push(("message_server", t("消息服务器必填").into()));
-                jump_tab.get_or_insert("conn");
+                errors.push(("message_server", "conn", t("消息服务器必填")));
             }
             if form.logon_group.is_empty() {
-                field_errors.push(("logon_group", t("登录组必填").into()));
-                jump_tab.get_or_insert("conn");
+                errors.push(("logon_group", "conn", t("登录组必填")));
             }
         }
         if form.snc_enabled && form.snc_name.is_empty() {
-            field_errors.push(("snc_name", t("SNC 名称必填").into()));
-            jump_tab.get_or_insert("snc");
-        }
-        if form.snc_enabled && form.username.is_empty() {
-            field_errors.push(("username", t("SNC 账户必填").into()));
-            // v5 Should #18：username 输入框与红字物理位于「凭据」页，
-            // 跳到 SNC 页会让用户看不到任何错误提示、无法完成保存。
-            // 用赋值而非 get_or_insert：即便前面已有 snc_name 错误也要
-            // 优先落到能看见 username 红字的页签。
-            jump_tab = Some("cred");
+            errors.push(("snc_name", "snc", t("SNC 名称必填")));
         }
 
-        self.field_errors = field_errors.into_iter().collect();
-        if !self.field_errors.is_empty() {
-            if let Some(tab) = jump_tab {
-                self.active_tab = tab;
+        self.field_errors = errors
+            .iter()
+            .map(|(field, _, message)| (*field, (*message).to_string()))
+            .collect();
+        if let Some(&(field, tab, _)) = errors.first() {
+            self.active_tab = tab;
+            self.content_scroll.set_offset(point(px(0.), px(0.)));
+            let field = match field {
+                "client" => Some(&self.client),
+                "username" => Some(&self.username),
+                "password" => Some(&self.password),
+                "system_id" => Some(&self.system_id),
+                "app_server" => Some(&self.app_server),
+                "system_number" => Some(&self.system_number),
+                "message_server" => Some(&self.message_server),
+                "logon_group" => Some(&self.logon_group),
+                "snc_name" => Some(&self.snc_name),
+                _ => None,
             }
+            .cloned();
+            let message = errors
+                .iter()
+                .map(|(_, _, message)| *message)
+                .collect::<Vec<_>>()
+                .join("\n");
+            // 焦点先交给已挂载的错误字段，关闭弹窗后焦点回到该输入框。
+            window.on_next_frame(move |window, cx| {
+                if let Some(input) = field {
+                    input.update(cx, |input, cx| input.focus(window, cx));
+                }
+                super::show_operation_error(
+                    window,
+                    cx,
+                    t("无法保存连接"),
+                    message,
+                    t("请补齐标记的字段后重试。"),
+                );
+            });
             cx.notify();
             return;
         }
 
+        self.saving = true;
+        self.focus_handle.focus(window, cx);
+        cx.notify();
         let store = AppState::global(cx).store.clone();
         let mp = self.master_password.clone();
+        let is_edit = self.editing_id.is_some();
+        let landscape_draft = self.landscape_draft;
+        cx.spawn_in(window, async move |this, window| {
+            let result = window
+                .background_executor()
+                .spawn(async move {
+                    if is_edit {
+                        cred_cmd::update_credential(&store, &mp, form)
+                    } else if landscape_draft {
+                        cred_cmd::add_landscape_credential(&store, &mp, form)
+                    } else {
+                        cred_cmd::add_credential(&store, &mp, form)
+                    }
+                    .map(|saved| saved.id)
+                })
+                .await;
 
-        let result = if self.editing_id.is_some() {
-            cred_cmd::update_credential(&store, &mp, form).map(|_| ())
-        } else {
-            cred_cmd::add_credential(&store, &mp, form).map(|_| ())
-        };
-
-        match result {
-            Ok(()) => {
-                // 保存成功：关闭面板回主界面
-                if let Some(app) = AppState::global(cx)
-                    .weak_app
-                    .clone()
-                    .and_then(|w| w.upgrade())
-                {
-                    app.update(cx, |app, cx| {
-                        app.active_panel = None;
-                        app.panel_title = None;
-                        app.panel_kind = None;
-                        cx.notify();
-                    });
+            let _ = this.update_in(window, |form, window, cx| {
+                form.saving = false;
+                match result {
+                    Ok(id) => {
+                        form.dirty = false;
+                        form.close_panel_now(cx);
+                        window.push_notification(t("凭据已保存"), cx);
+                        if let Some(page) = form.weak_main.upgrade() {
+                            page.update(cx, |page, cx| {
+                                page.refresh(cx);
+                                if login_after_save {
+                                    page.login(id, window, cx);
+                                }
+                            });
+                        }
+                    }
+                    Err(error) => super::show_operation_error(
+                        window,
+                        cx,
+                        t("无法保存连接"),
+                        error.to_string(),
+                        t("请检查填写内容和本地存储权限后重试。"),
+                    ),
                 }
-                window.push_notification(t("凭据已保存"), cx);
-                if let Some(page) = self.weak_main.upgrade() {
-                    page.update(cx, |p, cx| p.refresh(cx));
-                }
-            }
-            Err(e) => {
-                window.push_notification(tf("保存失败：{e}", &[&e.to_string()]), cx);
-            }
-        }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     // === 渲染辅助 ===
@@ -495,49 +572,55 @@ impl CredentialForm {
             .into_any_element()
     }
 
-    /// 页签条（分段控件样式：灰底轨道 + 白色活动段，全宽三等分，点击区域大）
-    fn render_tabs(weak: &WeakEntity<Self>, active_tab: &str, _cx: &Context<Self>) -> AnyElement {
+    /// 固定的操作页签，独立于下方内容滚动区域。
+    fn render_tabs(weak: &WeakEntity<Self>, active_tab: &str, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (accent, hover) = if theme.mode.is_dark() {
+            (theme.ring, rgb(0x263449).into())
+        } else {
+            (theme.primary, rgb(0xF1F5F9).into())
+        };
         h_flex()
             .flex_none()
-            .w_full()
-            .gap(px(3.))
-            .p(px(3.))
-            .bg(_cx.theme().secondary)
-            .rounded(_cx.theme().radius)
-            .children(TABS.iter().map(|id| {
-                let active = active_tab == *id;
-                let id = *id;
-                let label = tab_label(id);
+            .gap_1()
+            .border_b_1()
+            .border_color(theme.border)
+            .children(TABS.into_iter().map(|id| {
                 let weak = weak.clone();
-                div()
-                    .id(format!("form-tab-{id}"))
-                    .flex_1()
-                    .h(px(26.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(super::tokens::R_INNER))
-                    .cursor_pointer()
-                    .text_size(px(super::tokens::TS_BASE))
-                    .map(|this| {
-                        if active {
-                            this.bg(_cx.theme().popover)
-                                .border_1()
-                                .border_color(_cx.theme().border)
-                                .text_color(_cx.theme().foreground)
-                        } else {
-                            this.text_color(_cx.theme().muted_foreground)
-                        }
-                    })
-                    .child(label)
-                    .on_click(move |_, _, cx| {
-                        if let Some(form) = weak.upgrade() {
-                            form.update(cx, |form, cx| {
-                                form.active_tab = id;
-                                cx.notify();
-                            });
-                        }
-                    })
+                let selected = active_tab == id;
+                v_flex()
+                    .flex_none()
+                    .gap_1()
+                    .child(
+                        Button::new(format!("form-tab-{id}"))
+                            .min_w(px(60.))
+                            .px_3()
+                            .rounded(px(4.))
+                            .custom(
+                                ButtonCustomVariant::new(cx)
+                                    .foreground(if selected { accent } else { theme.foreground })
+                                    .hover(hover)
+                                    .active(theme.list_active),
+                            )
+                            .when(selected, |button| button.font_weight(FontWeight::SEMIBOLD))
+                            .label(tab_label(id))
+                            .on_click(move |_, _, cx| {
+                                if let Some(form) = weak.upgrade() {
+                                    form.update(cx, |form, cx| {
+                                        form.active_tab = id;
+                                        cx.notify();
+                                    });
+                                }
+                            }),
+                    )
+                    // 选中标记单独绘制，悬停或按下时依然可见。
+                    .child(
+                        div()
+                            .h(px(3.))
+                            .w_full()
+                            .rounded_t(px(2.))
+                            .when(selected, |line| line.bg(accent)),
+                    )
             }))
             .into_any_element()
     }
@@ -752,13 +835,6 @@ impl CredentialForm {
     fn render_conn_tab(&self, weak: &WeakEntity<Self>, cx: &Context<Self>) -> AnyElement {
         v_flex()
             .gap_2()
-            .child(Self::render_field(
-                t("显示名称"),
-                false,
-                Input::new(&self.display_name),
-                None,
-                cx,
-            ))
             .child(
                 h_flex()
                     .gap_2()
@@ -780,25 +856,6 @@ impl CredentialForm {
                         cx,
                     ))),
             )
-            .child(Self::render_choice_row(
-                weak,
-                t("环境"),
-                ENV_CODES
-                    .iter()
-                    .map(|v| {
-                        (
-                            v.to_string(),
-                            environment_label(v).to_string(),
-                            self.environment == *v,
-                        )
-                    })
-                    .collect(),
-                cx,
-                |form, v| {
-                    form.environment = v;
-                    form.dirty = true;
-                },
-            ))
             .child(Self::render_conn_type(weak, &self.connection_type, cx))
             // 按连接类型显示对应字段
             .when(self.connection_type == "direct", |this| {
@@ -841,6 +898,22 @@ impl CredentialForm {
                         ))),
                 )
             })
+            .when(
+                self.connection_type == "load_balancing" && !self.message_server_port.is_empty(),
+                |section| {
+                    section.child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(super::tokens::TS_SM))
+                                    .text_color(super::tokens::text_secondary(cx))
+                                    .child(t("消息服务器端口（只读）")),
+                            )
+                            .child(div().child(self.message_server_port.clone())),
+                    )
+                },
+            )
             .child(Self::render_field(
                 t("路由字符串"),
                 false,
@@ -855,15 +928,137 @@ impl CredentialForm {
                 None,
                 cx,
             ))
+            .child(self.render_gui_binding(weak, cx))
+            .child(self.render_post_login_row(weak.clone(), cx))
             .into_any_element()
+    }
+
+    fn render_gui_binding(&self, weak: &WeakEntity<Self>, cx: &Context<Self>) -> impl IntoElement {
+        let displayed = self
+            .sap_gui_path
+            .clone()
+            .unwrap_or_else(|| t("跟随本机默认").to_string());
+        let detected = self.detected_gui_path.clone();
+        let weak = weak.clone();
+        v_flex()
+            .gap_2()
+            .pt_2()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("SAP GUI"))
+            .child(
+                div()
+                    .text_color(super::tokens::text_secondary(cx))
+                    .child(displayed)
+                    .truncate(),
+            )
+            .child(
+                Button::new("connection-gui-select")
+                    .small()
+                    .outline()
+                    .label(t("选择 GUI 安装"))
+                    .dropdown_menu(move |menu, _, _| {
+                        let default_form = weak.clone();
+                        let browse_form = weak.clone();
+                        let mut menu = menu.item(PopupMenuItem::new(t("跟随本机默认")).on_click(
+                            move |_, _, cx| {
+                                if let Some(form) = default_form.upgrade() {
+                                    form.update(cx, |form, cx| {
+                                        form.set_gui_path(None);
+                                        cx.notify();
+                                    });
+                                }
+                            },
+                        ));
+                        if let Some(path) = detected.clone() {
+                            let detected_form = weak.clone();
+                            menu = menu.item(PopupMenuItem::new(t("绑定已检测到的安装")).on_click(
+                                move |_, window, cx| {
+                                    if let Some(form) = detected_form.upgrade() {
+                                        form.update(cx, |form, cx| {
+                                            form.choose_gui_path(&path, window, cx)
+                                        });
+                                    }
+                                },
+                            ));
+                        }
+                        menu.item(PopupMenuItem::new(t("浏览 sapshcut.exe…")).on_click(
+                            move |_, window, cx| {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("SAP GUI", &["exe"])
+                                    .pick_file()
+                                {
+                                    if let Some(form) = browse_form.upgrade() {
+                                        form.update(cx, |form, cx| {
+                                            form.choose_gui_path(
+                                                &path.to_string_lossy(),
+                                                window,
+                                                cx,
+                                            )
+                                        });
+                                    }
+                                }
+                            },
+                        ))
+                    }),
+            )
+    }
+
+    fn set_gui_path(&mut self, path: Option<String>) {
+        if self.sap_gui_path != path {
+            self.sap_gui_path = path;
+            self.dirty = true;
+        }
+    }
+
+    fn choose_gui_path(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match sap_backend::sap_automation::validate_gui_launcher(path) {
+            Ok(path) => {
+                self.set_gui_path(Some(path.to_string_lossy().into_owned()));
+                cx.notify();
+            }
+            Err(_) => super::show_operation_error(
+                window,
+                cx,
+                t("SAP GUI 安装不可用"),
+                t("所选目录应包含 sapshcut.exe 和 sapgui.exe。").to_string(),
+                t("请从 SAP GUI 安装目录选择 sapshcut.exe。"),
+            ),
+        }
     }
 
     /// 凭据页内容
     fn render_cred_tab(&self, weak: &WeakEntity<Self>, cx: &Context<Self>) -> AnyElement {
         v_flex()
-            .gap_2()
+            .gap_3()
             .child(Self::render_field(
-                t("客户端"),
+                t("业务名称"),
+                false,
+                Input::new(&self.display_name),
+                None,
+                cx,
+            ))
+            .child(Self::render_choice_row(
+                weak,
+                t("环境"),
+                ENV_CODES
+                    .iter()
+                    .map(|v| {
+                        (
+                            v.to_string(),
+                            environment_label(v).to_string(),
+                            self.environment == *v,
+                        )
+                    })
+                    .collect(),
+                cx,
+                |form, v| {
+                    form.environment = v;
+                    form.dirty = true;
+                },
+            ))
+            .child(Self::render_field(
+                t("集团"),
                 true,
                 Input::new(&self.client),
                 self.field_errors.get("client").map(|e| e.as_str()),
@@ -875,20 +1070,21 @@ impl CredentialForm {
                 } else {
                     t("用户名")
                 },
-                false,
+                self.snc_enabled,
                 Input::new(&self.username),
                 self.field_errors.get("username").map(|e| e.as_str()),
                 cx,
             ))
             .child(Self::render_field(
-                t("密码"),
+                t("SAP 密码"),
                 false,
                 Input::new(&self.password).mask_toggle(),
-                None,
+                self.field_errors
+                    .get("password")
+                    .map(|error| error.as_str()),
                 cx,
             ))
             .child(self.render_lang_row(weak.clone(), cx))
-            .child(self.render_post_login_row(weak.clone(), cx))
             .into_any_element()
     }
 
@@ -1113,7 +1309,6 @@ impl CredentialForm {
 
 impl Render for CredentialForm {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let is_edit = self.editing_id.is_some();
         let weak = cx.entity().downgrade();
 
         // 首次 render 挂输入框 Change 订阅（new() 阶段字段尚未构造完成）：
@@ -1126,7 +1321,7 @@ impl Render for CredentialForm {
                 (self.connection_id.clone(), None),
                 (self.client.clone(), Some("client")),
                 (self.username.clone(), Some("username")),
-                (self.password.clone(), None),
+                (self.password.clone(), Some("password")),
                 (self.app_server.clone(), Some("app_server")),
                 (self.system_number.clone(), Some("system_number")),
                 (self.message_server.clone(), Some("message_server")),
@@ -1137,33 +1332,35 @@ impl Render for CredentialForm {
                 (self.post_login_action.clone(), None),
             ];
             for (entity, key) in inputs {
-                cx.subscribe_in(&entity, window, move |this, _, event: &InputEvent, _, _| {
-                    if let InputEvent::Change = event {
-                        this.dirty = true;
-                        if let Some(k) = key {
-                            this.field_errors.remove(k);
+                cx.subscribe_in(
+                    &entity,
+                    window,
+                    move |this, _, event: &InputEvent, _, cx| {
+                        if let InputEvent::Change = event {
+                            this.dirty = true;
+                            if let Some(k) = key {
+                                if this.field_errors.remove(k).is_some() {
+                                    cx.notify();
+                                }
+                            }
                         }
-                    }
-                })
+                    },
+                )
                 .detach();
             }
+        }
 
-            // 客户端限 3 位数字（v1.4.0）：SAP client 为 3 位数字（000-999），
-            // 输入即过滤非数字字符并截断到 3 位；set_value 不触发 Change
-            //（无回写循环），用户键入产生的 Change 已先经上方订阅置脏
-            let client = self.client.clone();
-            cx.subscribe_in(&client, window, |this, _, event, window, cx| {
-                if let InputEvent::Change = event {
-                    let raw = this.client.read(cx).value().to_string();
-                    let sanitized: String =
-                        raw.chars().filter(|c| c.is_ascii_digit()).take(3).collect();
-                    if sanitized != raw {
-                        this.client
-                            .update(cx, |s, cx| s.set_value(sanitized.as_str(), window, cx));
-                    }
-                }
-            })
-            .detach();
+        if self.saving {
+            return v_flex()
+                .absolute()
+                .inset_0()
+                .track_focus(&self.focus_handle)
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(gpui_kit::component::spinner::Spinner::new())
+                .child(t("正在保存…"))
+                .into_any_element();
         }
 
         // 页签条（固定不滚动）
@@ -1174,7 +1371,7 @@ impl Render for CredentialForm {
             .border_1()
             .border_color(cx.theme().border)
             .rounded(cx.theme().radius)
-            .p_3()
+            .p_4()
             .child(match self.active_tab {
                 "conn" => self.render_conn_tab(&weak, cx),
                 "cred" => self.render_cred_tab(&weak, cx),
@@ -1209,14 +1406,22 @@ impl Render for CredentialForm {
                     )
                     .child(
                         Button::new("form-save")
-                            .primary()
-                            .label(if is_edit {
-                                t("保存修改")
-                            } else {
-                                t("创建凭据")
-                            })
+                            .label(t("保存"))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.save(window, cx);
+                                this.save(false, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("form-save-and-login")
+                            .primary()
+                            .disabled(
+                                self.weak_main
+                                    .upgrade()
+                                    .is_some_and(|page| page.read(cx).is_logging_in()),
+                            )
+                            .label(t("保存并登录"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.save(true, window, cx);
                             })),
                     ),
             );
@@ -1233,7 +1438,7 @@ impl Render for CredentialForm {
                 let key = event.keystroke.key.as_str();
                 if event.keystroke.modifiers.control && key == "enter" {
                     cx.stop_propagation();
-                    this.save(window, cx);
+                    this.save(false, window, cx);
                 } else if key == "escape" {
                     cx.stop_propagation();
                     this.request_close(window, cx);
@@ -1257,5 +1462,87 @@ impl Render for CredentialForm {
                     .child(content),
             )
             .child(footer)
+            .into_any_element()
+    }
+}
+
+fn valid_client(value: &str) -> bool {
+    value.len() == 3 && value.bytes().all(|digit| digit.is_ascii_digit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Credential, CredentialForm, MainPage, MasterSecret};
+    use crate::state::AppState;
+    use gpui_kit::component::{Root, WindowExt as _};
+    use gpui_kit::{AppContext as _, TestAppContext, TestDispatcher};
+
+    #[test]
+    fn invalid_group_prompts_and_retains_landscape_draft() {
+        let mut cx = TestAppContext::build(TestDispatcher::new(0), None);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            AppState::init(cx);
+        });
+
+        let mut editor = None;
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let main =
+                cx.new(|cx| MainPage::new(MasterSecret::new("demo only".into()), window, cx));
+            let form = cx.new(|cx| {
+                CredentialForm::new(
+                    Some(Credential {
+                        connection_id: "Offline Example".into(),
+                        uuid: "example-service".into(),
+                        client: "03".into(),
+                        system_id: "DEV".into(),
+                        app_server: "demo.invalid".into(),
+                        system_number: "00".into(),
+                        ..Credential::default()
+                    }),
+                    MasterSecret::new("demo only".into()),
+                    main.downgrade(),
+                    window,
+                    cx,
+                )
+            });
+            editor = Some(form.clone());
+            Root::new(form, window, cx)
+        });
+        let editor = editor.expect("credential form created");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            editor.update(cx, |form, cx| {
+                form.mark_landscape_draft();
+                form.save(false, window, cx);
+                assert!(form.field_errors.contains_key("client"));
+                assert!(!form.is_saving());
+            });
+            window.simulate_next_frame(cx);
+            assert!(window.has_active_dialog(cx));
+            window.close_dialog(cx);
+            editor.update(cx, |form, cx| {
+                assert_eq!(form.client.read(cx).value().as_str(), "03");
+                form.client
+                    .update(cx, |input, cx| input.set_value("030", window, cx));
+                let demo_input = " leading and trailing ";
+                form.password
+                    .update(cx, |input, cx| input.set_value(demo_input, window, cx));
+                let collected = form.collect(cx);
+                assert_eq!(collected.client, "030");
+                assert_eq!(collected.uuid, "example-service");
+                assert_eq!(collected.password, demo_input);
+            });
+        });
+    }
+
+    #[test]
+    fn client_preserves_leading_zeros_and_requires_three_ascii_digits() {
+        for valid in ["000", "030", "300"] {
+            assert!(super::valid_client(valid));
+        }
+        for invalid in ["", "30", "0300", "0 0", "０３０", "-30"] {
+            assert!(!super::valid_client(invalid));
+        }
     }
 }

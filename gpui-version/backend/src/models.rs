@@ -11,6 +11,9 @@ fn default_datetime() -> DateTime<Utc> {
 pub struct Credential {
     #[serde(default)]
     pub id: String,
+    /// Stable ID supplied by a portable connection file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_id: Option<String>,
     #[serde(default)]
     pub connection_id: String,
     #[serde(default)]
@@ -81,6 +84,9 @@ pub struct Credential {
     /// 显示名称（自定义别名，为空时使用 connection_id）
     #[serde(default)]
     pub display_name: Option<String>,
+    /// 本机 SAP GUI 安装对应的 sapshcut.exe。未绑定时跟随应用设置。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sap_gui_path: Option<String>,
     /// Service UUID（SAP GUI 8.10 的 -uuid 参数）
     #[serde(default)]
     pub uuid: String,
@@ -163,6 +169,23 @@ pub struct SapConnection {
     pub sncop: Option<String>,
     /// SNC 名称（如 p:CN=DS4, OU=SAP-HEC, O=SAP SE, C=DE）
     pub snc_name: Option<String>,
+    #[serde(default)]
+    pub client: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub source_file: Option<String>,
+    /// An unresolved or conflicting reference must not be imported as a usable target.
+    #[serde(default)]
+    pub unresolved_reference: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewMode {
+    #[default]
+    Simple,
+    Full,
 }
 
 /// 应用设置
@@ -198,6 +221,8 @@ pub struct AppSettings {
     /// 紧凑密度（更小的卡片间距与内边距）
     #[serde(default)]
     pub compact_mode: bool,
+    #[serde(default)]
+    pub view_mode: ViewMode,
     /// 剪贴板自动清空秒数（0 = 不清空）
     #[serde(default = "default_clipboard_clear")]
     pub clipboard_clear_seconds: u32,
@@ -214,6 +239,8 @@ pub struct AppSettings {
     /// 关闭时为经典边到边布局
     #[serde(default)]
     pub island_layout: bool,
+    #[serde(default)]
+    pub hidden_in_simple: Vec<String>,
 }
 
 fn default_batch_interval() -> u32 {
@@ -252,11 +279,13 @@ impl Default for AppSettings {
             ui_language: "zh".to_string(),
             group_by_environment: true,
             compact_mode: false,
+            view_mode: ViewMode::default(),
             clipboard_clear_seconds: 20,
             default_group: String::new(),
             pinned_credential_ids: Vec::new(),
             recent_days: 7,
             island_layout: false,
+            hidden_in_simple: Vec::new(),
         }
     }
 }

@@ -8,8 +8,8 @@ use gpui_kit::component::theme::ThemeMode;
 use gpui_kit::{App, WeakEntity};
 use sap_backend::Store;
 
-use crate::ui::main_page::MainPage;
 use crate::ui::SapApp;
+use crate::ui::main_page::MainPage;
 
 /// 应用全局状态（GPUI Global）
 pub struct AppState {
@@ -103,76 +103,62 @@ fn customize_theme_defaults(cx: &mut App) {
     }
     let theme = Theme::global_mut(cx);
 
-    // === 浅色主题（对齐 Tauri 版 Light — Refined Blue） ===
+    // Match the approved workspace mockup. Control outlines are stronger than dividers.
     let light = std::rc::Rc::make_mut(&mut theme.light_theme);
-    // 三层背景（2026-09-15 配色加深，修正"整体偏淡"）：
-    // 主界面 #E2E6EF（90% alpha 仍透 Mica 壁纸色调）/ 弹窗+卡片 白 / 子容器+chip #D8DDE8；
-    // sidebar 仅剩导入表格盒使用（与卡片统一白底）；活动栏深壳配色在 ui/mod.rs 硬编码
-    light.colors.background = Some("#E2E6EFE6".into());
-    light.colors.popover = Some("#ffffff".into());
-    light.colors.secondary = Some("#D8DDE8".into());
+    light.colors.background = Some("#FFFFFF".into());
+    light.colors.popover = Some("#FFFFFF".into());
+    light.colors.secondary = Some("#F6F8FC".into());
     light.colors.sidebar = Some("#FFFFFF".into());
-    // 标题栏与内容统一（v1.4.0 方案 A）：title_bar 改与 background 同值——
-    // 深色主题本就同值（#0A0B14B3），浅色对齐后主界面/面板/锁定三态底色一致，
-    // 修复面板标题条白、内容灰的两截观感与锁定页白条突兀；v1.2.0 白壳定案
-    // 部分回退（活动栏深壳不动）
-    light.colors.title_bar = Some("#E2E6EFE6".into());
-    // hairline 相应加深一档（原 #E7EBF2 为白壳调校，灰底上不可辨）
-    light.colors.title_bar_border = Some("#D3D9E4".into());
-    // 文本：主文本深 / 弱化文本中灰（v1.2.0 提深一档 #6A7290：对白 4.75:1，
-    // placeholder/信息性小字达 AA；impeccable 点名 placeholder 是无障碍翻车点）
-    light.colors.foreground = Some("#1a1d2e".into());
-    light.colors.muted_foreground = Some("#6A7290".into());
-    // 边框与危险色（v1.2.0 统一 Carbon 红 #da1e28：与生产环境色同源，
-    // 对白 5.0:1 达 AA，消除双红并存；图形/文字一色两用均达标）
-    light.colors.border = Some("#CFD5E2".into());
-    light.colors.danger = Some("#da1e28".into());
-    // 语义色：成功 / 警告（与 Tauri 版 success / warning 一致）
-    light.colors.success = Some("#16a34a".into());
-    light.colors.warning = Some("#d97706".into());
-    // 主色：系统蓝
-    light.colors.primary = Some("#007AFF".into());
-    light.colors.primary_hover = Some("#3395FF".into());
-    light.colors.primary_active = Some("#0066D6".into());
+    light.colors.title_bar = Some("#FFFFFF".into());
+    light.colors.title_bar_border = Some("#E2E8F0".into());
+    light.colors.foreground = Some("#17283D".into());
+    light.colors.muted_foreground = Some("#596B80".into());
+    light.colors.border = Some("#E2E8F0".into());
+    light.colors.input = Some("#73849A".into());
+    light.colors.ring = Some("#366DCF".into());
+    light.colors.table_head = Some("#F6F8FC".into());
+    light.colors.table_head_foreground = Some("#596B80".into());
+    light.colors.list_active = Some("#EFF5FF".into());
+    light.colors.list_active_border = Some("#90B6F7".into());
+    light.colors.danger = Some("#B52736".into());
+    light.colors.success = Some("#126C68".into());
+    light.colors.warning = Some("#935210".into());
+    light.colors.primary = Some("#1957CE".into());
+    light.colors.primary_hover = Some("#1443A3".into());
+    light.colors.primary_active = Some("#113784".into());
     light.colors.primary_foreground = Some("#FFFFFF".into());
-    // 字体：微软雅黑（对齐 Tauri 版 --font-stack 首选）
+    light.colors.switch = Some("#73849A".into());
     light.font_family = Some("Microsoft YaHei".into());
-    // 圆角：常规 10 / 弹窗 14（对齐 Tauri 版 --radius / --radius-lg）
-    light.radius = Some(10);
-    light.radius_lg = Some(14);
+    light.radius = Some(8);
+    light.radius_lg = Some(12);
 
-    // === 深色主题（对齐 Tauri 版 Dark — Refined Blue） ===
     let dark = std::rc::Rc::make_mut(&mut theme.dark_theme);
-    // 三层背景：主界面深蓝黑 / 弹窗+卡片+批量栏 深灰 / 子容器+chip 更深灰
-    // （同浅色：底色 70% alpha 透 Mica）
-    dark.colors.background = Some("#0A0B14B3".into());
-    // 卡片/弹窗面提亮（v1.2.0）：#14161f -> #151B29 蓝调面板，浮起感更强
-    dark.colors.popover = Some("#151B29".into());
-    dark.colors.secondary = Some("#1e2130".into());
-    dark.colors.sidebar = Some("#0A0B14B3".into());
-    dark.colors.title_bar = Some("#0A0B14B3".into());
-    // v1.4.3 加深一档：#262a3a 对标题栏底仅 1.38 分界偏弱，#343B52 提到 1.77
-    dark.colors.title_bar_border = Some("#343B52".into());
-    // 文本：主文本近白 / 弱化文本中灰（v1.2.0 提亮 #828DA6：对深卡 5.3:1 达 AA）
-    dark.colors.foreground = Some("#edeff5".into());
-    dark.colors.muted_foreground = Some("#828DA6".into());
-    // 边框提为白 8% 近似（v1.2.0，随卡片提亮同步）/ 危险色提亮降饱和
-    dark.colors.border = Some("#2B3242".into());
-    // v1.4.3 提亮一档过 AA 小字线：#E5484D 对深卡 4.40 → #EF5356 4.95
-    dark.colors.danger = Some("#EF5356".into());
-    // 语义色：成功 / 警告（深色下提亮保证对比度）
-    dark.colors.success = Some("#22c55e".into());
-    dark.colors.warning = Some("#f59e0b".into());
-    // 主色：系统蓝（深色变体，v1.4.3 加深一档过 AA：原 #3B82F6 白字仅 3.68，
-    // #2E6BE6 白字 4.81；按压档相应加深 #2456B8 保持 hover>primary>active 明度序）
+    dark.colors.background = Some("#182132".into());
+    dark.colors.popover = Some("#182132".into());
+    dark.colors.secondary = Some("#121A29".into());
+    dark.colors.sidebar = Some("#182132".into());
+    dark.colors.title_bar = Some("#182132".into());
+    dark.colors.title_bar_border = Some("#354156".into());
+    dark.colors.foreground = Some("#F0F4FB".into());
+    dark.colors.muted_foreground = Some("#A8B6C9".into());
+    dark.colors.border = Some("#354156".into());
+    dark.colors.input = Some("#8898AF".into());
+    dark.colors.ring = Some("#7EAAED".into());
+    dark.colors.table_head = Some("#121A29".into());
+    dark.colors.table_head_foreground = Some("#A8B6C9".into());
+    dark.colors.list_active = Some("#203656".into());
+    dark.colors.list_active_border = Some("#508AD7".into());
+    dark.colors.danger = Some("#FF909A".into());
+    dark.colors.success = Some("#63D7CC".into());
+    dark.colors.warning = Some("#FFD693".into());
     dark.colors.primary = Some("#2E6BE6".into());
-    dark.colors.primary_hover = Some("#5A9CF8".into());
-    dark.colors.primary_active = Some("#2456B8".into());
+    dark.colors.primary_hover = Some("#2358C4".into());
+    dark.colors.primary_active = Some("#194797".into());
     dark.colors.primary_foreground = Some("#FFFFFF".into());
-    // 字体与圆角（同浅色）
+    dark.colors.switch = Some("#697B94".into());
     dark.font_family = Some("Microsoft YaHei".into());
-    dark.radius = Some(10);
-    dark.radius_lg = Some(14);
+    dark.radius = Some(8);
+    dark.radius_lg = Some(12);
 
     // 通知弹窗（toast）移至右下角：kit 默认 TopRight 出现在窗口顶部，
     // 382px 宽的 toast 会盖住面板标题（如"分组管理"，用户反馈截图）。
@@ -186,8 +172,11 @@ fn customize_theme_defaults(cx: &mut App) {
 /// 否则 UI 显示已开启而系统实际不会自启。
 #[cfg(windows)]
 pub fn set_auto_start(enabled: bool) -> Result<(), String> {
-    use winreg::enums::*;
+    if crate::preview_mode() {
+        return Err("预览模式下无法修改 Windows 开机启动设置。".into());
+    }
     use winreg::RegKey;
+    use winreg::enums::*;
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let run = hkcu
         .open_subkey_with_flags(

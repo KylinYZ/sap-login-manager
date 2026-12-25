@@ -8,8 +8,11 @@ pub mod crypto;
 pub mod dpapi;
 pub mod models;
 pub mod sap_automation;
+pub mod sapconfig;
 pub mod sap_parser;
 pub mod sap_scripting;
+#[cfg(windows)]
+pub mod shortcut_import;
 pub mod storage;
 pub mod window_ctl;
 

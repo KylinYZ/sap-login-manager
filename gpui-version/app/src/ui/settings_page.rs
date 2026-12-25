@@ -319,7 +319,8 @@ impl SettingsPage {
                                                         );
                                                         return;
                                                     }
-                                                    // 保存成功才刷新设置页并报成功
+                                                    // 保存成功后关闭弹窗，刷新设置页并提示结果。
+                                                    window.close_dialog(cx);
                                                     window.refresh();
                                                     window.push_notification(
                                                         t("已开启免密模式"),

@@ -1,0 +1,14 @@
+SAP 登录管理器 · Windows x64
+
+选择「为所有用户安装」时，默认程序目录为 %ProgramFiles%\SAPLoginManager，需要管理员授权。
+选择「仅为我安装」时，默认程序目录为 %LOCALAPPDATA%\Programs\SAPLoginManager。
+个人数据保存在 %LOCALAPPDATA%\SAPLoginManager\data。请从开始菜单启动。
+升级前请完全退出程序并备份整个数据目录。卸载会保留个人数据。
+
+便携版直接运行 sap-login-manager-gpui.exe，个人数据保存在 EXE 同级的 data 目录。
+安装版与便携版分别读取各自的数据目录。迁移前请先备份，打开原有库需要对应的主密码。
+
+首次打开请按提示设置主密码。可从本机 SAP GUI 获取连接，或用「导入连接配置」读取 .sapconfig。
+examples\example.sapconfig 使用虚构地址，可用于预览。实际登录需要已安装 SAP GUI 并能访问目标系统。
+
+完整使用说明见 https://github.com/KylinYZ/sap-login-manager/blob/main/gpui-version/docs/USAGE.md

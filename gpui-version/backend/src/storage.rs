@@ -69,13 +69,47 @@ pub enum StorageError {
     WritesBlockedAfterInitFailure,
 }
 
-/// 便携版：数据存储在 exe 同目录下的 data/ 文件夹
-fn get_app_data_dir() -> Result<PathBuf, StorageError> {
-    let dir = std::env::current_exe()
+/// 安装版使用当前用户的数据目录。便携版和调试预览各自保留 EXE 旁的数据。
+pub fn app_data_dir() -> PathBuf {
+    let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
-        .join("data");
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let local_app_data = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute());
+    select_data_dir(
+        &exe_dir,
+        local_app_data.as_deref(),
+        preview_mode(),
+        exe_dir.join("installed.flag").is_file(),
+    )
+}
+
+fn select_data_dir(
+    exe_dir: &std::path::Path,
+    local_app_data: Option<&std::path::Path>,
+    preview: bool,
+    installed: bool,
+) -> PathBuf {
+    if preview {
+        exe_dir.join("preview-data")
+    } else if installed {
+        local_app_data
+            .map(|path| path.join("SAPLoginManager").join("data"))
+            .unwrap_or_else(|| exe_dir.join("data"))
+    } else {
+        exe_dir.join("data")
+    }
+}
+
+/// Release 启动始终使用正式的便携数据约定。
+pub fn preview_mode() -> bool {
+    cfg!(debug_assertions) && std::env::args_os().skip(1).any(|arg| arg == "--preview")
+}
+
+fn get_app_data_dir() -> Result<PathBuf, StorageError> {
+    let dir = app_data_dir();
     fs::create_dir_all(&dir)?;
     Ok(dir)
 }
@@ -610,6 +644,24 @@ pub fn add_credential_to_group(
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn data_directory_respects_installed_portable_and_preview_modes() {
+        let executable = std::path::Path::new("app");
+        let local = std::path::Path::new("user-local");
+        assert_eq!(
+            select_data_dir(executable, Some(local), false, true),
+            local.join("SAPLoginManager").join("data")
+        );
+        assert_eq!(
+            select_data_dir(executable, Some(local), false, false),
+            executable.join("data")
+        );
+        assert_eq!(
+            select_data_dir(executable, Some(local), true, true),
+            executable.join("preview-data")
+        );
+    }
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
 

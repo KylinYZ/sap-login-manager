@@ -80,6 +80,106 @@ fn utf8_len(b: u8) -> usize {
 /// 英文翻译表：中文原文 → 英文
 fn en_lookup(key: &'static str) -> &'static str {
     match key {
+        "本机默认" => "Local default",
+        "单独指定" => "Explicit binding",
+        "双击系统登录" => "Double-click a system to sign in",
+        "在精简模式显示 {name}" => "Show {name} in simple mode",
+        "选择 {name}" => "Select {name}",
+        "全选当前列表" => "Select all visible connections",
+        "精简显示" => "Show in simple",
+        "集团 / 账号" => "Client / account",
+        "业务系统" => "Business system",
+        "搜索系统、集团或账号" => "Search system, client or account",
+        "预览模式仅使用隔离的示例配置。请正常启动以读取本机 SAP Logon。" => {
+            "Preview uses isolated sample configuration. Start normally to read your local SAP Logon entries."
+        }
+        "预览数据中没有连接" => "No connections in the preview data",
+        "可手动添加测试连接，或提供预览配置后重新读取。" => {
+            "Add a test connection manually, or provide a preview configuration and scan again."
+        }
+        "请在 SAP Logon 中确认已配置连接，再重新读取，或手动添加。" => {
+            "Check the configured connections in SAP Logon and scan again, or add a connection manually."
+        }
+        "工作空间" => "Workspace",
+        "可添加" => "Available",
+        "已添加" => "Already added",
+        "来源目标冲突" => "Conflicting source targets",
+        "目标信息不完整" => "Incomplete target",
+        "目标变化，需核对" => "Target changed",
+        "查看冲突" => "View conflict",
+        "已保存目标为 {target}。请在连接列表核对原记录。" => {
+            "Saved target: {target}. Review the original record in the connection list."
+        }
+        "现有连接和账号已保留。" => "The existing connection and account are retained.",
+        "SAP 配置读取未完成" => "SAP configuration scan was incomplete",
+        "可使用已读到的连接，或检查配置后重新读取。" => {
+            "Use available connections, or check the configuration and scan again."
+        }
+        "正在保存所选连接…" => "Saving selected connections…",
+        "未检测到 SAP GUI。登录前请安装，或在高级设置中指定。" => {
+            "SAP GUI was not detected. Install it or specify its location in advanced settings."
+        }
+        "已检测到 {n} 个 SAP GUI 安装。缺少集团和账号时可稍后补全。" => {
+            "Detected {n} SAP GUI installation(s). Missing client and account details can be filled in later."
+        }
+        "正在检测本机 SAP GUI 和 SAP Logon 连接…" => {
+            "Looking for SAP GUI and local SAP Logon connections…"
+        }
+        "确认登录信息" => "Review login details",
+        "请检查提示后重试，当前选择仍保留。" => {
+            "Review the message and try again. Your selection is still available."
+        }
+        "已添加 {added} 个连接，跳过 {skipped} 个。缺少登录信息的连接可点补全。" => {
+            "Added {added} connection(s), skipped {skipped}. Use Complete details for connections missing login details."
+        }
+        "请先检查 SAP 窗口，再核对 GUI 安装和连接设置。" => {
+            "Check for any open SAP windows, then verify SAP GUI and your connection settings."
+        }
+        "请检查数据目录后重试。" => "Check the data directory and try again.",
+        "可使用单条连接验证模拟登录反馈。" => {
+            "Use a single connection to test the simulated launch feedback."
+        }
+        "模拟启动失败。预览没有启动 SAP GUI。" => {
+            "Simulated launch failure. SAP GUI was not started."
+        }
+        "预览模式不会启动 SAP GUI。" => "Preview mode does not start SAP GUI.",
+        "隔离预览" => "Isolated preview",
+        "正在启动…" => "Starting…",
+        "待补全" => "Incomplete",
+        "补全" => "Complete",
+        "编辑登录信息" => "Edit sign-in details",
+        "设置精简显示失败" => "Could not change simple mode visibility",
+        "在精简模式隐藏" => "Hide in simple mode",
+        "在精简模式显示" => "Show in simple mode",
+        "选择要显示的连接" => "Choose which connections to show",
+        "精简模式没有可见连接" => "No connections are shown in simple mode",
+        "个人备份与旧格式" => "Personal backups and legacy formats",
+        "切换模式失败" => "Could not switch modes",
+        "切换精简模式" => "Switch to simple mode",
+        "切换完全模式" => "Switch to full mode",
+        "精简模式" => "Simple mode",
+        "完全模式" => "Full mode",
+        "可读取本机 SAP Logon、导入连接配置文件，或手动添加。" => {
+            "Find a connection in SAP Logon, import a connection file, or add one manually."
+        }
+        "添加第一个 SAP 连接" => "Add your first SAP connection",
+        "手动添加" => "Add manually",
+        "导入连接配置" => "Import connection file",
+        "导出连接配置" => "Export connection file",
+        "从本机获取" => "Find in SAP Logon",
+        "从本机 SAP GUI 获取" => "Find in SAP Logon",
+        "保存并登录" => "Save and sign in",
+        "正在保存…" => "Saving…",
+        "有未保存的修改。离开后，本次输入将丢失。" => {
+            "Leaving will discard your unsaved changes."
+        }
+        "请填写 SAP 登录密码。" => "Enter the SAP password.",
+        "用户名必填" => "Enter a username",
+        "集团必须是三位数字，例如 030。" => "Enter a three-digit client, such as 030.",
+        "SAP 密码" => "SAP password",
+        "集团" => "Client",
+        "业务名称" => "System name",
+        "高级设置" => "Advanced settings",
         // === 通用 ===
         "取消" => "Cancel",
         "保存" => "Save",
@@ -148,6 +248,40 @@ fn en_lookup(key: &'static str) -> &'static str {
 
         // === 表单页签与字段 ===
         "连接" => "Connection",
+        "系统连接" => "System connections",
+        "新增连接" => "New connection",
+        "导入快捷方式" => "Import shortcut",
+        "无法导入快捷方式" => "Could not import shortcut",
+        "请选择指向 sapshcut.exe 的 SAP 快捷方式。" => {
+            "Select an SAP shortcut targeting sapshcut.exe."
+        }
+        "系统与路由" => "System and routing",
+        "登录账号" => "Account",
+        "跟随本机默认" => "Use local default",
+        "选择 GUI 安装" => "Choose GUI installation",
+        "绑定已检测到的安装" => "Use detected installation",
+        "浏览 sapshcut.exe…" => "Browse for sapshcut.exe…",
+        "SAP GUI 安装不可用" => "SAP GUI installation unavailable",
+        "所选目录应包含 sapshcut.exe 和 sapgui.exe。" => {
+            "The folder must contain sapshcut.exe and sapgui.exe."
+        }
+        "请从 SAP GUI 安装目录选择 sapshcut.exe。" => {
+            "Choose sapshcut.exe from the SAP GUI installation folder."
+        }
+        "无法保存连接" => "Could not save connection",
+        "请补齐标记的字段后重试。" => "Complete the marked fields and try again.",
+        "请检查填写内容和本地存储权限后重试。" => {
+            "Check the values and local storage permissions, then try again."
+        }
+        "连接 / 账号" => "Connection / account",
+        "双击登录" => "Double-click to sign in",
+        "登录失败" => "SAP sign-in could not start",
+        "请编辑连接并补齐所需字段。" => {
+            "Edit the connection and complete the required fields."
+        }
+        "请检查 SAP GUI 安装和连接设置。" => {
+            "Check the SAP GUI installation and connection settings."
+        }
         "凭据" => "Credential",
         "连接名" => "Connection Name",
         "系统标识 (SID)" => "System ID (SID)",
@@ -228,7 +362,7 @@ fn en_lookup(key: &'static str) -> &'static str {
         "最近使用范围" => "Recent Usage Window",
         "「最近使用 / 最近登录」只显示 N 天内登录过的凭据" => {
             "「Recent」only shows credentials logged in within N days"
-        },
+        }
         "1 天" => "1 day",
         "3 天" => "3 days",
         "7 天" => "7 days",
@@ -237,27 +371,27 @@ fn en_lookup(key: &'static str) -> &'static str {
         "最近 {n} 天没有登录记录" => "No logins in the last {n} days",
         "还没有收藏的凭据\n在凭据卡片上点星标即可收藏" => {
             "No favorites yet\nClick the star on a credential card to add one"
-        },
+        }
         "主密码丢失无法找回" => "Master password cannot be recovered",
         "主密码是解锁本地数据的唯一凭证，应用只保存验证哈希，不存储明文，无任何找回机制" => {
             "The master password is the only key to your local data. Only a verification hash is stored - there is no recovery mechanism"
-        },
+        }
         "忘记主密码 = 加密数据永久无法解密" => {
             "Forgetting the master password means the encrypted data can never be decrypted"
-        },
+        }
         "备份数据目录可防误删，但备份同样需要主密码才能解密" => {
             "Backing up the data folder prevents accidental loss, but backups still require the master password to decrypt"
-        },
+        }
         "请务必妥善保管主密码，并定期备份数据目录" => {
             "Keep the master password safe and back up the data folder regularly"
-        },
+        }
         "权责声明" => "Disclaimer",
         "本软件按「现状」提供，作者不对因使用本软件导致的任何数据丢失、凭据泄露承担责任" => {
             "This software is provided \"as is\". The author is not liable for any data loss or credential leakage caused by using it"
-        },
+        }
         "将公司凭据存入本软件前，请自行确认符合贵司信息安全与合规规定，相关责任由使用者承担" => {
             "Before storing company credentials, confirm compliance with your company's security policies; related liabilities rest with the user"
-        },
+        }
         "剪贴板自动清空" => "Auto-clear Clipboard",
         "列表" => "List",
 
@@ -269,7 +403,9 @@ fn en_lookup(key: &'static str) -> &'static str {
         "请输入当前主密码" => "Please enter the current master password",
         "新主密码至少 6 位" => "New password must be at least 6 characters",
         "两次输入的新密码不一致" => "Passwords do not match",
-        "主密码已修改，所有凭据已重新加密" => "Master password changed; all credentials re-encrypted",
+        "主密码已修改，所有凭据已重新加密" => {
+            "Master password changed; all credentials re-encrypted"
+        }
         "凭据已保存" => "Credential saved",
         "请输入主密码" => "Please enter the master password",
         "主密码错误" => "Incorrect master password",
@@ -321,7 +457,9 @@ fn en_lookup(key: &'static str) -> &'static str {
         "未选择备份文件" => "No backup file selected",
         "验证并导入" => "Verify & Import",
         "已导入 {n} 条连接" => "Imported {n} connection(s)",
-        "备份中的连接均已存在，未新增" => "All connections already exist; nothing imported",
+        "备份中的连接均已存在，未新增" => {
+            "All connections already exist; nothing imported"
+        }
         // BAT 批量导入 / 导出（sapshcut 脚本）
         "SAP 配置" => "SAP Config",
         "导出格式" => "Export format",
@@ -340,7 +478,9 @@ fn en_lookup(key: &'static str) -> &'static str {
             "Parse sapshcut commands for batch import. Deduplicated by system+client+user (duplicates skipped by default); passwords are encrypted on import; invalid lines are highlighted."
         }
         "选择 BAT 脚本文件" => "Select a BAT script file",
-        "未在文件中找到 sapshcut 登录命令" => "No sapshcut login commands found in the file",
+        "未在文件中找到 sapshcut 登录命令" => {
+            "No sapshcut login commands found in the file"
+        }
         "读取失败：{e}" => "Failed to read: {e}",
         "未选择 BAT 文件" => "No BAT file selected",
         "第 {line} 行 · {summary}" => "Line {line} · {summary}",
@@ -397,12 +537,12 @@ fn en_lookup(key: &'static str) -> &'static str {
         "安全须知" => "Security Notice",
         "主密码是解锁本地数据的唯一凭证，丢失后无法找回。请务必妥善保管主密码，并定期备份数据目录。" => {
             "The master password is the only key to your local data and cannot be recovered. Keep it safe and back up the data folder regularly"
-        },
+        }
         "复制全部链接" => "Copy All Links",
         "点击复制全部项目链接" => "Click to copy all project links",
         "共 {n} 个开源项目 · 左键打开主页，右键复制链接" => {
             "{n} open source projects - left-click to open homepage, right-click to copy a link"
-        },
+        }
 
         // === 数字 + 单位 / 时间 ===
         "1 秒" => "1s",
@@ -441,12 +581,16 @@ fn en_lookup(key: &'static str) -> &'static str {
 
         // === 搜索与列表 ===
         "搜索凭据，Enter 直接登录…" => "Search credentials, Enter to logon…",
-        "搜索 名称/系统/用户名/描述/服务器…" => "Search name / SID / user / description / server…",
+        "搜索 名称/系统/用户名/描述/服务器…" => {
+            "Search name / SID / user / description / server…"
+        }
         "筛选连接名 / 描述 / Workspace" => "Filter connection / description / Workspace",
         "未找到匹配的凭据" => "No matching credentials",
         "该分组暂无凭据" => "No credentials in this group",
         "该环境下暂无凭据" => "No credentials in this environment",
-        "试试更换搜索关键词，或切换分组筛选" => "Try different keywords, or adjust the group filter",
+        "试试更换搜索关键词，或切换分组筛选" => {
+            "Try different keywords, or adjust the group filter"
+        }
         "检查 SAP Logon 是否已安装，或在设置中手动指定路径" => {
             "Check that SAP Logon is installed, or set its path in Settings"
         }
@@ -502,7 +646,9 @@ fn en_lookup(key: &'static str) -> &'static str {
         "链接已复制到剪贴板" => "Link copied to clipboard",
         "复制链接" => "Copy Link",
         "点击复制项目链接" => "Click to copy project link",
-        "复制密码后到时自动清空剪贴板" => "Clipboard auto-clears after copying password",
+        "复制密码后到时自动清空剪贴板" => {
+            "Clipboard auto-clears after copying password"
+        }
         "缺少密码" => "Password missing",
         "缺少关键信息：{}" => "Missing required fields: {}",
         "请检查：{}" => "Please check: {}",
@@ -538,18 +684,24 @@ fn en_lookup(key: &'static str) -> &'static str {
         "显示名称" => "Display Name",
         "连接类型" => "Connection Type",
         "未启用 SNC，使用密码登录" => "SNC off — logon with password",
-        "启用后登录无需密码（使用 SNC 证书）" => "Log on without password via SNC certificate",
+        "启用后登录无需密码（使用 SNC 证书）" => {
+            "Log on without password via SNC certificate"
+        }
         "主密码至少 6 位" => "Master password must be at least 6 characters",
         "保存失败：{e}" => "Save failed: {e}",
         "{base_name} (副本)" => "{base_name} (copy)",
         "两次输入的密码不一致" => "Passwords do not match",
         "请输入主密码以解锁凭据" => "Enter master password to unlock",
         "请输入新主密码" => "Enter the new master password",
-        "所有凭据将用新密码重新加密" => "All credentials will be re-encrypted with the new password",
+        "所有凭据将用新密码重新加密" => {
+            "All credentials will be re-encrypted with the new password"
+        }
         "主密码用于加密所有凭据，请妥善保管。忘记主密码将无法恢复数据。" => {
             "The master password encrypts all credentials. Without it, data cannot be recovered."
         }
-        "设置主密码以保护您的凭据" => "Set a master password to protect your credentials",
+        "设置主密码以保护您的凭据" => {
+            "Set a master password to protect your credentials"
+        }
         "输入主密码以验证" => "Enter master password to verify",
         "验证并开启" => "Verify & Enable",
         "验证并导出" => "Verify & Export",
@@ -584,9 +736,15 @@ fn en_lookup(key: &'static str) -> &'static str {
         "该分组下有 {count} 个凭据，请选择处理方式：" => {
             "{count} credential(s) in this group — choose how to handle them:"
         }
-        "移入默认分组（保留 {count} 项凭据）" => "Move to default group (keep {count} credential(s))",
-        "同时删除 {count} 项凭据（不可恢复）" => "Also delete {count} credential(s) (irreversible)",
-        "分组已删除，凭据已移入默认分组" => "Group deleted; credentials moved to default group",
+        "移入默认分组（保留 {count} 项凭据）" => {
+            "Move to default group (keep {count} credential(s))"
+        }
+        "同时删除 {count} 项凭据（不可恢复）" => {
+            "Also delete {count} credential(s) (irreversible)"
+        }
+        "分组已删除，凭据已移入默认分组" => {
+            "Group deleted; credentials moved to default group"
+        }
         "分组及内部凭据已删除" => "Group and its credentials deleted",
         "删除失败：{e}" => "Delete failed: {e}",
         "移动失败：{e}" => "Move failed: {e}",
@@ -630,13 +788,17 @@ fn en_lookup(key: &'static str) -> &'static str {
         }
         "写入 Windows 注册表（当前用户）" => "Writes Windows Registry (current user)",
         "最小化到托盘" => "Minimize to Tray",
-        "最小化时隐藏窗口，从托盘左键唤回" => "Hide window on minimize; click tray icon to restore",
+        "最小化时隐藏窗口，从托盘左键唤回" => {
+            "Hide window on minimize; click tray icon to restore"
+        }
         "关闭窗口时最小化到托盘" => "Minimize to Tray on Close",
         "点关闭按钮不退出，从托盘菜单退出可彻底关闭" => {
             "Close button hides to tray; quit from the tray menu"
         }
         "紧凑模式" => "Compact Mode",
-        "更小的卡片高度，列表显示更多凭据" => "Shorter cards to fit more credentials",
+        "更小的卡片高度，列表显示更多凭据" => {
+            "Shorter cards to fit more credentials"
+        }
         "留空自动检测 SAP Logon" => "Leave blank to auto-detect SAP Logon",
         "SAP 安装目录或 saplogon.exe 完整路径，留空自动检测" => {
             "SAP install dir or full saplogon.exe path; leave blank to auto-detect"
@@ -647,13 +809,19 @@ fn en_lookup(key: &'static str) -> &'static str {
         "可填 SAP 安装目录（自动定位 saplogon/sapshcut）或 saplogon.exe 完整路径；留空则自动检测。登录与打开 SAP Logon 均以本设置优先。" => {
             "Enter the SAP install directory (saplogon/sapshcut located automatically) or the full saplogon.exe path; leave blank to auto-detect. Both logon and Open SAP Logon prefer this setting."
         }
-        "批量登录多个凭据时的间隔时间" => "Delay between batch logons of multiple credentials",
-        "新增凭据时预填的 SAP 登录语言" => "SAP logon language prefilled for new credentials",
+        "批量登录多个凭据时的间隔时间" => {
+            "Delay between batch logons of multiple credentials"
+        }
+        "新增凭据时预填的 SAP 登录语言" => {
+            "SAP logon language prefilled for new credentials"
+        }
         "默认（按环境归类）" => "Default (grouped by environment)",
 
         // === 关于 ===
         "GPU 加速 UI 框架（Zed）" => "GPU-accelerated UI framework (Zed)",
-        "UI 组件库（按钮/输入/菜单/主题）" => "UI components (button/input/menu/theme)",
+        "UI 组件库（按钮/输入/菜单/主题）" => {
+            "UI components (button/input/menu/theme)"
+        }
         "数据序列化" => "Serialization",
         "日期时间" => "Date & time",
         "凭据 ID 生成" => "Credential ID generation",
@@ -667,7 +835,9 @@ fn en_lookup(key: &'static str) -> &'static str {
         "错误定义" => "Error definitions",
         "日志门面" => "Logging facade",
         "分享连接信息" => "Share connection info",
-        "已分享 {ok}/{} 个连接信息到剪贴板" => "Shared {ok}/{} connection info to clipboard",
+        "已分享 {ok}/{} 个连接信息到剪贴板" => {
+            "Shared {ok}/{} connection info to clipboard"
+        }
         "复制失败：{e}" => "Copy failed: {e}",
         "复制密码失败：{e}" => "Copy password failed: {e}",
 
@@ -743,7 +913,9 @@ fn en_lookup(key: &'static str) -> &'static str {
             "Logon and run: executes in the matching logged-on session, or logs on automatically first"
         }
         "正在执行脚本，请稍候…" => "Script is running, please wait…",
-        "已在已登录的会话中执行脚本" => "Script executed in the existing logged-on session",
+        "已在已登录的会话中执行脚本" => {
+            "Script executed in the existing logged-on session"
+        }
         "未检测到对应会话，已自动登录并执行脚本" => {
             "No matching session found — logged on automatically and executed the script"
         }
@@ -751,8 +923,12 @@ fn en_lookup(key: &'static str) -> &'static str {
 
         // v4：保存失败必须可见，新增的 3 条错误提示
         "保存设置失败：{e}" => "Failed to save settings: {e}",
-        "保存自动执行脚本指针失败：{e}" => "Failed to save the auto-run script pointer: {e}",
-        "保存自动执行脚本设置失败：{e}" => "Failed to save the auto-run script setting: {e}",
+        "保存自动执行脚本指针失败：{e}" => {
+            "Failed to save the auto-run script pointer: {e}"
+        }
+        "保存自动执行脚本设置失败：{e}" => {
+            "Failed to save the auto-run script setting: {e}"
+        }
 
         // v5 批 2：可见错误通道 / 降级提示 / 批量汇总 / 重试入口
         "全局热键注册失败：{e}。托盘菜单仍可唤回窗口。" => {
@@ -789,6 +965,34 @@ fn en_lookup(key: &'static str) -> &'static str {
         }
 
         // 兜底：未收录的 key 原样返回（由调用方回落）
+        "选择 SAP 快捷方式" => "Select SAP shortcuts",
+        "快捷方式导入预览" => "Shortcut import preview",
+        "可导入" => "Ready to import",
+        "已导入 {added} 条，跳过 {skipped} 条重复连接。" => "Imported {added}; skipped {skipped} duplicates.",
+        "已添加，导入时跳过" => "Already added; will skip",
+        "已选 {count} 条 · 读取失败 {failed} 个" => "{count} selected · {failed} unreadable",
+        "待补集团" => "Enter a client",
+        "打开编辑" => "Open in editor",
+        "有 {count} 个文件读取失败。" => "Could not read {count} files.",
+        "核对连接和集团。导入后可在连接列表补填登录密码。" => "Check the connections and clients. You can add passwords in the connection list after import.",
+        "正在导入…" => "Importing…",
+        "正在读取 {count} 个快捷方式…" => "Reading {count} shortcuts…",
+        "确认导入" => "Confirm import",
+        "请查看列表中的失败原因，再选择要导入的连接。" => "Review the failures and choose the connections to import.",
+        "请核对 SAP Logon 中的连接" => "Verify the connection in SAP Logon",
+        "请补填已勾选连接的集团，或取消勾选相应条目。" => "Enter a client for each selected connection or clear its checkbox.",
+        "部分快捷方式无法读取" => "Some shortcuts could not be read",
+        "请选择 Windows .lnk 快捷方式。" => "Select a Windows .lnk shortcut.",
+        "无法初始化 Windows 快捷方式读取。" => "Could not initialize the Windows shortcut reader.",
+        "无法打开 Windows 快捷方式。" => "Could not open the Windows shortcut.",
+        "快捷方式格式无法读取。" => "The shortcut format could not be read.",
+        "无法读取快捷方式文件。" => "Could not read the shortcut file.",
+        "无法读取快捷方式目标。" => "Could not read the shortcut target.",
+        "该快捷方式未指向 sapshcut.exe。" => "This shortcut does not point to sapshcut.exe.",
+        "无法读取快捷方式参数。" => "Could not read the shortcut options.",
+        "快捷方式参数过长。" => "The shortcut options are too long.",
+        "快捷方式缺少系统标识或用户名。" => "The shortcut is missing the SAP system ID or username.",
+        "本批重复，导入时跳过" => "Duplicate in selection; will skip",
         _ => key,
     }
 }

@@ -1,0 +1,17 @@
+{
+  "formatVersion": 1,
+  "connections": [
+    {
+      "id": "example-test-system-01",
+      "name": "示例 SAP 测试系统",
+      "systemId": "TST",
+      "connectionType": "direct",
+      "appServer": "sap.example.invalid",
+      "systemNumber": "00",
+      "environment": "test",
+      "client": "030",
+      "language": "ZH",
+      "guiVersion": "auto"
+    }
+  ]
+}

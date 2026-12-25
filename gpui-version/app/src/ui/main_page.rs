@@ -6,36 +6,37 @@
 //! - 卡片式列表（uniform_list 虚拟滚动），后台线程执行 SAP 登录
 //! - 多选：勾选框 / Ctrl、Shift 点选；底部批量操作栏
 
-use super::i18n::{t, tf};
 use super::MasterSecret;
+use super::i18n::{t, tf};
 use std::collections::HashSet;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::ElementExt as _;
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
+    ActiveTheme as _, Colorize as _, Disableable as _, Icon, Sizable as _, ThemeStyled as _,
+    WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     menu::{DropdownMenu as _, PopupMenuItem},
-    v_flex, ActiveTheme as _, Colorize as _, Disableable as _, Icon, Sizable as _,
-    ThemeStyled as _, WindowExt as _,
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use sap_backend::commands::{credentials as cred_cmd, sap as sap_cmd, settings as settings_cmd};
-use sap_backend::models::{Credential, Group};
+use sap_backend::models::{Credential, Group, ViewMode};
 
 use crate::state::AppState;
 
 use super::credential_card;
-use super::credential_form::{environment_label, language_label, ENV_CODES, LANG_CODES};
+use super::credential_form::{ENV_CODES, LANG_CODES, environment_label, language_label};
 use super::tokens;
 
-use super::cred_filter::{credential_in_group, env_alias, env_rank, within_recent_days, SortBy};
+use super::cred_filter::{SortBy, credential_in_group, env_alias, env_rank, within_recent_days};
 pub(crate) use super::cred_filter::{group_display_name, system_group_env};
 
 /// 分组下拉弹层：菜单行（勾选标记 + 名称 + 数量徽标）。主题色由调用方传入。
@@ -160,13 +161,13 @@ pub struct MainPage {
     pub(crate) last_selected_ix: Option<usize>,
     /// 登录进行中（防重复触发）
     logging_in: bool,
+    last_login_request: Option<std::time::Instant>,
+    simple_selection: Option<String>,
+    simple_scroll: UniformListScrollHandle,
     /// 正在登录的凭据 ID（单条登录时卡片按钮显示「登录中…」并禁用）
     logging_in_id: Option<String>,
     /// 刚复制密码成功的凭据 ID（卡片显示 ✓，1.5s 后清除）
     copied_id: Option<String>,
-    /// 当前悬停的卡片凭据 ID（控制置顶/收藏按钮悬停显示；
-    /// 按领域 ID 记录——列表可重排，序号会在排序变化后指向别的卡片）
-    pub(crate) hovered_card: Option<String>,
     /// 分组下拉弹层：系统分组分区折叠状态
     collapsed_system: bool,
     /// 分组下拉弹层：自定义分组分区折叠状态
@@ -242,9 +243,8 @@ impl MainPage {
             }
         };
 
-        let search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(t("搜索 名称/系统/用户名/描述/服务器…"))
-        });
+        let search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t("搜索系统、集团或账号")));
         let _search_subscription =
             cx.subscribe_in(&search_input, window, |this, _, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -261,11 +261,7 @@ impl MainPage {
         let recent_days: u32 = {
             let s = store.lock();
             let d = s.settings.recent_days;
-            if d == 0 {
-                7
-            } else {
-                d
-            }
+            if d == 0 { 7 } else { d }
         };
 
         let mut page = Self {
@@ -285,9 +281,11 @@ impl MainPage {
             selected: HashSet::new(),
             last_selected_ix: None,
             logging_in: false,
+            last_login_request: None,
+            simple_selection: None,
+            simple_scroll: UniformListScrollHandle::new(),
             logging_in_id: None,
             copied_id: None,
-            hovered_card: None,
             collapsed_system: false,
             collapsed_custom: false,
             group_pop_width: 280.0,
@@ -408,7 +406,7 @@ impl MainPage {
     pub fn on_language_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let input = self.search_input.clone();
         input.update(cx, |s, cx| {
-            s.set_placeholder(t("搜索 名称/系统/用户名/描述/服务器…"), window, cx);
+            s.set_placeholder(t("搜索系统、集团或账号"), window, cx);
         });
         cx.notify();
     }
@@ -666,6 +664,9 @@ impl MainPage {
     /// 信息缺失的凭据在此兜底拦截（右键菜单与悬停按钮此前各自 disabled，
     /// 双击等路径曾绕过校验直接发起登录）
     pub fn login(&mut self, cred_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.login_request_available() {
+            return;
+        }
         let store = AppState::global(cx).store.clone();
         let hint = {
             let s = store.lock();
@@ -675,13 +676,16 @@ impl MainPage {
                 .and_then(credential_card::login_disabled_hint)
         };
         if let Some(hint) = hint {
-            window.push_notification(hint, cx);
+            super::show_operation_error(
+                window,
+                cx,
+                t("登录失败"),
+                hint,
+                t("请编辑连接并补齐所需字段。"),
+            );
             return;
         }
-        if self.logging_in {
-            window.push_notification(t("正在登录中，请稍候…"), cx);
-            return;
-        }
+        self.last_login_request = Some(std::time::Instant::now());
         self.logging_in = true;
         self.logging_in_id = Some(cred_id.clone());
         cx.notify();
@@ -691,7 +695,7 @@ impl MainPage {
         cx.spawn_in(window, async move |this, window| {
             let result = window
                 .background_executor()
-                .spawn(async move { sap_cmd::login_to_sap(&store, &mp, cred_id) })
+                .spawn(async move { launch_connection(&store, &mp, cred_id) })
                 .await;
 
             _ = this.update_in(window, |page: &mut Self, window, cx| {
@@ -699,12 +703,282 @@ impl MainPage {
                 page.logging_in_id = None;
                 match result {
                     Ok(()) => window.push_notification(t("已发起 SAP 登录"), cx),
-                    Err(e) => window.push_notification(tf("登录失败：{e}", &[&e.to_string()]), cx),
+                    Err(e) => super::show_operation_error(
+                        window,
+                        cx,
+                        t("登录失败"),
+                        e.to_string(),
+                        t("请先检查 SAP 窗口，再核对 GUI 安装和连接设置。"),
+                    ),
                 }
                 page.refresh(cx);
             });
         })
         .detach();
+    }
+
+    fn login_request_available(&self) -> bool {
+        !self.logging_in
+            && self
+                .last_login_request
+                .is_none_or(|at| at.elapsed() >= std::time::Duration::from_millis(900))
+    }
+
+    pub(super) fn open_or_login(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.login_request_available() {
+            return;
+        }
+        if self
+            .credentials
+            .iter()
+            .find(|cred| cred.id == id)
+            .is_some_and(|cred| credential_card::login_disabled_hint(cred).is_some())
+        {
+            self.open_edit(id, window, cx);
+        } else {
+            self.login(id, window, cx);
+        }
+    }
+
+    pub(super) fn toggle_simple_visibility(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let store = AppState::global(cx).store.clone();
+        let mut settings = store.lock().settings.clone();
+        if settings.hidden_in_simple.contains(&id) {
+            settings.hidden_in_simple.retain(|hidden| hidden != &id);
+        } else {
+            settings.hidden_in_simple.push(id);
+        }
+        if let Err(error) = settings_cmd::save_settings(&store, settings) {
+            super::show_operation_error(
+                window,
+                cx,
+                t("设置精简显示失败"),
+                error.to_string(),
+                t("请检查数据目录后重试。"),
+            );
+        }
+        cx.notify();
+    }
+
+    fn simple_connections(&self, cx: &App) -> Vec<usize> {
+        let store = AppState::global(cx).store.lock();
+        let hidden = &store.settings.hidden_in_simple;
+        self.credentials
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, cred)| (!hidden.contains(&cred.id)).then_some(ix))
+            .collect()
+    }
+
+    fn handle_simple_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.focus_handle.is_focused(window) {
+            return false;
+        }
+        let key = event.keystroke.key.as_str();
+        if !matches!(key, "enter" | "arrowup" | "arrowdown") {
+            return false;
+        }
+        let visible = self.simple_connections(cx);
+        if visible.is_empty() {
+            return false;
+        }
+        let current = visible
+            .iter()
+            .position(|&ix| Some(&self.credentials[ix].id) == self.simple_selection.as_ref())
+            .unwrap_or(0);
+        if key == "enter" {
+            if !event.is_held {
+                self.open_or_login(self.credentials[visible[current]].id.clone(), window, cx);
+            }
+        } else {
+            let next = if key == "arrowup" {
+                current.saturating_sub(1)
+            } else {
+                (current + 1).min(visible.len() - 1)
+            };
+            self.simple_selection = Some(self.credentials[visible[next]].id.clone());
+            self.simple_scroll
+                .scroll_to_item(next, ScrollStrategy::Nearest);
+            cx.notify();
+        }
+        cx.stop_propagation();
+        true
+    }
+
+    fn render_first_run(&self, cx: &mut Context<Self>) -> AnyElement {
+        v_flex()
+            .id("first-run")
+            .absolute()
+            .inset_0()
+            .overflow_y_scroll()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .items_center()
+            .p_5()
+            .bg(cx.theme().popover)
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(490.))
+                    .flex_none()
+                    .mt_5()
+                    .p_5()
+                    .gap_4()
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        h_flex()
+                            .size_10()
+                            .justify_center()
+                            .rounded(px(10.))
+                            .bg(cx.theme().list_active)
+                            .child(
+                                Icon::new(IconName::Layers)
+                                    .size_5()
+                                    .text_color(cx.theme().primary),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(22.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(t("添加第一个 SAP 连接")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(tokens::text_secondary(cx))
+                            .child(t("可读取本机 SAP Logon、导入连接配置文件，或手动添加。")),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                Button::new("first-run-discover")
+                                    .primary()
+                                    .label(t("从本机 SAP GUI 获取"))
+                                    .on_click(|_, window, cx| super::request_discovery(window, cx)),
+                            )
+                            .child(
+                                Button::new("first-run-config")
+                                    .outline()
+                                    .label(t("导入连接配置"))
+                                    .on_click(|_, window, cx| {
+                                        super::sapconfig_page::pick_and_open(window, cx)
+                                    }),
+                            )
+                            .child(
+                                Button::new("first-run-manual")
+                                    .outline()
+                                    .label(t("手动添加"))
+                                    .on_click(|_, window, cx| {
+                                        super::open_credential_panel(None, window, cx)
+                                    }),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_simple(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let visible = self.simple_connections(cx);
+        if !visible
+            .iter()
+            .any(|&ix| Some(&self.credentials[ix].id) == self.simple_selection.as_ref())
+        {
+            self.simple_selection = visible.first().map(|&ix| self.credentials[ix].id.clone());
+        }
+        let root = v_flex()
+            .id("simple-workspace")
+            .absolute()
+            .inset_0()
+            .bg(cx.theme().popover)
+            .min_h_0()
+            .items_stretch()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_key_down));
+        if visible.is_empty() {
+            return root
+                .child(
+                    v_flex()
+                        .p_5()
+                        .gap_3()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(t("精简模式没有可见连接")),
+                        )
+                        .child(
+                            Button::new("simple-show-connections")
+                                .outline()
+                                .label(t("选择要显示的连接"))
+                                .on_click(|_, window, cx| super::request_full_mode(window, cx)),
+                        ),
+                )
+                .into_any_element();
+        }
+        let page = cx.entity();
+        let count = visible.len();
+        root.pt_4()
+            .child(
+                uniform_list("simple-rows", count, move |range, _, cx| {
+                    let state = page.read(cx);
+                    let weak = page.downgrade();
+                    range
+                        .filter_map(|ix| state.credentials.get(*visible.get(ix)?))
+                        .map(|cred| {
+                            div()
+                                .w_full()
+                                .px_4()
+                                .pb_2()
+                                .child(render_simple_row(
+                                    cred,
+                                    state.simple_selection.as_ref() == Some(&cred.id),
+                                    state.logging_in,
+                                    state.logging_in_id.as_deref() == Some(cred.id.as_str()),
+                                    &weak,
+                                    cx,
+                                ))
+                                .into_any_element()
+                        })
+                        .collect()
+                })
+                .track_scroll(&self.simple_scroll)
+                .w_full()
+                .flex_1()
+                .min_h_0(),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
+                    .px_4()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().secondary)
+                    .text_size(px(12.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t("双击系统登录")),
+            )
+            .vertical_scrollbar(&self.simple_scroll)
+            .into_any_element()
     }
 
     /// 切换收藏
@@ -961,8 +1235,17 @@ impl MainPage {
         if ids.is_empty() {
             return;
         }
-        if self.logging_in {
-            window.push_notification(t("正在登录中，请稍候…"), cx);
+        if !self.login_request_available() {
+            return;
+        }
+        if crate::preview_mode() {
+            super::show_operation_error(
+                window,
+                cx,
+                t("隔离预览"),
+                t("预览模式不会启动 SAP GUI。").into(),
+                t("可使用单条连接验证模拟登录反馈。"),
+            );
             return;
         }
         // 与单条登录同一守卫：缺失关键信息的凭据不发起，避免整批被单个失败拖住
@@ -997,6 +1280,7 @@ impl MainPage {
             );
         }
         self.logging_in = true;
+        self.last_login_request = Some(std::time::Instant::now());
         let count = ids.len();
         cx.notify();
 
@@ -1026,10 +1310,13 @@ impl MainPage {
                     Err(e) => {
                         // v5 Should #11：后端错误文案已带「已成功登录 N 个，请勿重复登录」，
                         // 这里再点明部分会话可能已打开，避免用户重试开出重复会话
-                        window.push_notification(
-                            tf("批量登录中断（部分会话可能已打开）：{e}", &[&e.to_string()]),
+                        super::show_operation_error(
+                            window,
                             cx,
-                        )
+                            t("批量登录中断"),
+                            e.to_string(),
+                            t("部分会话可能已打开。请检查 SAP 窗口后再决定是否重试。"),
+                        );
                     }
                 }
                 page.refresh(cx);
@@ -1851,6 +2138,15 @@ impl MainPage {
                             })),
                     )
                     .child(
+                        Button::new("batch-config-export")
+                            .ghost()
+                            .small()
+                            .label(t("导出连接配置"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                super::sapconfig_page::export_ids(this.selected_ids(), window, cx);
+                            })),
+                    )
+                    .child(
                         Button::new("batch-delete")
                             .danger()
                             .ghost()
@@ -1894,6 +2190,10 @@ impl MainPage {
         crate::state::touch_activity(cx);
         let key: &str = event.keystroke.key.as_ref();
         let mods = &event.keystroke.modifiers;
+        let simple = AppState::global(cx).store.lock().settings.view_mode == ViewMode::Simple;
+        if simple && self.handle_simple_key(event, window, cx) {
+            return;
+        }
         let is_searching = !self.search_query.is_empty();
 
         if mods.control && key == "n" {
@@ -1902,20 +2202,25 @@ impl MainPage {
         } else if mods.control && key == "k" {
             cx.stop_propagation();
             cx.dispatch_action(&crate::ui::OpenCommandPalette);
-        } else if mods.control && key == "f" {
+        } else if !simple && mods.control && key == "f" {
             cx.stop_propagation();
             let input = self.search_input.clone();
             input.update(cx, |s, cx| s.focus(window, cx));
         } else if mods.control && key == "l" {
             cx.stop_propagation();
             cx.dispatch_action(&crate::ui::LockApp);
-        } else if key == "enter" && !is_searching && self.selected.len() == 1 {
+        } else if !simple
+            && key == "enter"
+            && !event.is_held
+            && !is_searching
+            && self.selected.len() == 1
+        {
             cx.stop_propagation();
             let Some(id) = self.selected.iter().next().cloned() else {
                 return;
             };
             self.login(id, window, cx);
-        } else if key == "arrowdown" && !is_searching && !self.filtered.is_empty() {
+        } else if !simple && key == "arrowdown" && !is_searching && !self.filtered.is_empty() {
             cx.stop_propagation();
             let cur = self.last_selected_ix.unwrap_or(0);
             let next = (cur + 1).min(self.filtered.len() - 1);
@@ -1927,7 +2232,7 @@ impl MainPage {
                 self.last_selected_ix = Some(next);
                 cx.notify();
             }
-        } else if key == "arrowup" && !is_searching && !self.filtered.is_empty() {
+        } else if !simple && key == "arrowup" && !is_searching && !self.filtered.is_empty() {
             cx.stop_propagation();
             let cur = self.last_selected_ix.unwrap_or(0);
             let prev = cur.saturating_sub(1);
@@ -1951,6 +2256,14 @@ impl Focusable for MainPage {
 
 impl Render for MainPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.credentials.is_empty() && self.load_error.is_none() {
+            return self.render_first_run(cx);
+        }
+        if AppState::global(cx).store.lock().settings.view_mode == ViewMode::Simple
+            && self.load_error.is_none()
+        {
+            return self.render_simple(cx);
+        }
         let count = self.filtered.len();
         let selected_count = self.selected.len();
         let is_searching = !self.search_query.is_empty();
@@ -1958,7 +2271,7 @@ impl Render for MainPage {
         let empty_all = self.credentials.is_empty();
         let filter_active =
             is_searching || self.selected_group.is_some() || self.env_filter.is_some();
-        let any_selected = selected_count > 0;
+        let wide = window.viewport_size().width >= px(650.);
         let compact = {
             let s = AppState::global(cx).store.lock();
             s.settings.compact_mode
@@ -1976,19 +2289,17 @@ impl Render for MainPage {
                         let cred = page.filtered.get(ix)?;
                         let is_selected = page.selected.contains(&cred.id);
                         let is_pinned = page.pinned.contains(&cred.id);
-                        let is_hovered = page.hovered_card.as_deref() == Some(cred.id.as_str());
                         let just_copied = page.copied_id.as_deref() == Some(cred.id.as_str());
                         Some(
                             div()
+                                .w_full()
                                 .px_3()
-                                .pt_2()
                                 .child(credential_card::render_card(
                                     cred,
                                     ix,
                                     is_selected,
                                     is_pinned,
-                                    is_hovered,
-                                    any_selected,
+                                    wide,
                                     compact,
                                     just_copied,
                                     page.logging_in_id.as_deref(),
@@ -2002,6 +2313,7 @@ impl Render for MainPage {
             },
         )
         .track_scroll(&self.list_scroll)
+        .w_full()
         .flex_1()
         .min_h_0();
 
@@ -2069,10 +2381,33 @@ impl Render for MainPage {
                 this.child(self.render_batch_bar(cx))
             });
 
-        // 筛选行：分组下拉（flex_1 占满剩余宽）+ 排序下拉 + 右缘计数。
-        // 搜索框已上移自绘标题栏（SapApp 渲染同一 Entity<InputState>，见 mod.rs
-        // render_title_bar），原独立搜索行删除；排序下拉从搜索行并入本行，
-        // 头部从三行缩到两行，列表纵向多显示约一行卡片
+        let toolbar = h_flex()
+            .flex_none()
+            .gap_2()
+            .p_3()
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&self.search_input)
+                        .prefix(Icon::new(IconName::Search).size_4())
+                        .bg(cx.theme().popover)
+                        .border_color(cx.theme().input)
+                        .cleanable(true),
+                ),
+            )
+            .child(
+                Button::new("new-connection")
+                    .primary()
+                    .icon(IconName::Plus)
+                    .label(t("新增连接"))
+                    .on_click(|_, window, cx| super::open_credential_panel(None, window, cx)),
+            )
+            .child(
+                Button::new("discover-connection")
+                    .outline()
+                    .label(t("从本机获取"))
+                    .on_click(|_, window, cx| super::request_discovery(window, cx)),
+            );
+
         let filter_row = h_flex()
             .flex_none()
             .items_center()
@@ -2256,7 +2591,62 @@ impl Render for MainPage {
             .pt_1()
             .children(chips);
 
-        // 右侧内容列：筛选行 + 环境 chips 行 + 列表区
+        let list_header = h_flex()
+            .items_center()
+            .gap_2()
+            .flex_none()
+            .mx_3()
+            .mt_2()
+            .px_3()
+            .py_2()
+            .bg(cx.theme().table_head)
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .text_size(px(tokens::TS_SM))
+            .text_color(cx.theme().table_head_foreground)
+            .child(
+                h_flex()
+                    .w(px(credential_card::CHECK_WIDTH))
+                    .flex_none()
+                    .child(
+                        gpui_kit::component::checkbox::Checkbox::new("worklist-check-all")
+                            .accessibility_label(t("全选当前列表"))
+                            .checked(count > 0 && selected_count == count)
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_select_all(cx))),
+                    ),
+            )
+            .child(div().flex_1().min_w_0().truncate().child(t("业务系统")))
+            .child(
+                div()
+                    .w(px(credential_card::account_width(wide)))
+                    .flex_none()
+                    .truncate()
+                    .child(t("集团 / 账号")),
+            )
+            .when(wide, |row| {
+                row.child(
+                    div()
+                        .w(px(credential_card::GUI_WIDTH))
+                        .flex_none()
+                        .child("SAP GUI"),
+                )
+            })
+            .child(
+                div()
+                    .w(px(credential_card::SIMPLE_WIDTH))
+                    .flex_none()
+                    .text_center()
+                    .child(t("精简显示")),
+            )
+            .child(
+                div()
+                    .w(px(credential_card::ACTIONS_WIDTH))
+                    .flex_none()
+                    .text_right()
+                    .child(t("操作")),
+            );
+
+        // 列表标题固定在滚动区上方。
         let content = v_flex()
             .flex_1()
             .min_h_0()
@@ -2273,8 +2663,10 @@ impl Render for MainPage {
                         .child(tf("加载失败：{e}（已保留上次成功加载的数据）", &[&err])),
                 )
             })
+            .child(toolbar)
             .child(filter_row)
-            .child(chips_row)
+            .when(wide, |content| content.child(chips_row))
+            .when(count > 0, |content| content.child(list_header))
             .child(list_area);
 
         // 根：absolute().inset_0() 锚定到 mod.rs 的 relative wrapper——
@@ -2293,7 +2685,186 @@ impl Render for MainPage {
             .when_some(self.pending_delete_cred_id.clone(), |root, cred_id| {
                 root.child(self.render_delete_confirm_dialog(cred_id, cx))
             })
+            .into_any_element()
     }
+}
+
+fn launch_connection(
+    store: &sap_backend::Store,
+    master: &MasterSecret,
+    id: String,
+) -> sap_backend::commands::CmdResult<()> {
+    if crate::preview_mode() {
+        // The debug preview always uses a local stand-in and never starts an external process.
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        return Err(sap_backend::commands::CommandError::External(
+            t("模拟启动失败。预览没有启动 SAP GUI。").into(),
+        ));
+    }
+    sap_cmd::login_to_sap(store, master, id)
+}
+
+fn render_simple_row(
+    cred: &Credential,
+    selected: bool,
+    busy: bool,
+    launching: bool,
+    weak: &WeakEntity<MainPage>,
+    cx: &App,
+) -> AnyElement {
+    use gpui_kit::component::menu::ContextMenuExt as _;
+    let id = cred.id.clone();
+    let name = cred
+        .display_name
+        .clone()
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| cred.connection_id.clone());
+    let env = credential_card::env_label(&cred.environment).unwrap_or_else(|| t("未分类"));
+    let account = if cred.username.is_empty() {
+        t("待补全").into()
+    } else {
+        cred.username.clone()
+    };
+    let detail = format!(
+        "{}  ·  {} {}  ·  {}",
+        account,
+        t("集团"),
+        if cred.client.is_empty() {
+            "—"
+        } else {
+            &cred.client
+        },
+        language_label(&cred.language)
+    );
+    let needs_info = credential_card::login_disabled_hint(cred).is_some();
+    let (env_bg, env_fg) = tokens::env_soft_colors(&cred.environment, cx);
+    let secondary = cx.theme().secondary;
+    let foreground = tokens::text_secondary(cx);
+    h_flex()
+        .id(ElementId::Name(SharedString::from(format!(
+            "simple-row-{id}"
+        ))))
+        .debug_selector(|| "simple-connection-row".into())
+        .w_full()
+        .h(px(74.))
+        .px_4()
+        .gap_3()
+        .border_1()
+        .rounded(px(11.))
+        .border_color(if selected {
+            cx.theme().list_active_border
+        } else {
+            cx.theme().border
+        })
+        .when(selected, |row| row.bg(cx.theme().list_active))
+        .hover(move |row| row.bg(secondary.opacity(0.46)))
+        .on_click({
+            let weak = weak.clone();
+            let id = id.clone();
+            move |event, window, cx| {
+                if let Some(page) = weak.upgrade() {
+                    page.update(cx, |page, cx| {
+                        page.focus_handle.focus(window, cx);
+                        page.simple_selection = Some(id.clone());
+                        cx.notify();
+                        if event.click_count() == 2 {
+                            page.open_or_login(id.clone(), window, cx);
+                        }
+                    });
+                }
+            }
+        })
+        .context_menu({
+            let weak = weak.clone();
+            let id = id.clone();
+            move |menu, _, _| {
+                let weak = weak.clone();
+                let export = credential_card::config_export_item(id.clone());
+                let id = id.clone();
+                menu.item(
+                    PopupMenuItem::new(t("编辑登录信息")).on_click(move |_, window, cx| {
+                        if let Some(page) = weak.upgrade() {
+                            page.update(cx, |page, cx| page.open_edit(id.clone(), window, cx));
+                        }
+                    }),
+                ).item(export)
+            }
+        })
+        .child(
+            h_flex()
+                .size_10()
+                .flex_none()
+                .justify_center()
+                .rounded(px(10.))
+                .bg(env_bg)
+                .child(
+                    Icon::new(credential_card::system_icon(&cred.environment))
+                        .size_5()
+                        .text_color(env_fg),
+                ),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(15.))
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .rounded(px(4.))
+                                .px_1()
+                                .bg(env_bg)
+                                .text_color(env_fg)
+                                .text_size(px(11.))
+                                .child(env),
+                        ),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_color(foreground)
+                        .text_size(px(12.))
+                        .child(detail),
+                ),
+        )
+        .child(
+            Button::new(SharedString::from(format!("simple-login-{id}")))
+                .small()
+                .when(selected && !needs_info, |button| button.primary())
+                .when(!selected || needs_info, |button| button.outline())
+                .when(needs_info, |button| button.text_color(cx.theme().warning))
+                .icon(IconName::ArrowRight)
+                .disabled(busy)
+                .label(if launching {
+                    t("正在启动…")
+                } else if needs_info {
+                    t("补全")
+                } else {
+                    t("登录")
+                })
+                .on_click({
+                    let weak = weak.clone();
+                    move |_, window, cx| {
+                        cx.stop_propagation();
+                        if let Some(page) = weak.upgrade() {
+                            page.update(cx, |page, cx| page.open_or_login(id.clone(), window, cx));
+                        }
+                    }
+                }),
+        )
+        .into_any_element()
 }
 
 impl MainPage {

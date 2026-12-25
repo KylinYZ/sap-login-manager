@@ -10,26 +10,42 @@ mod window_state;
 use gpui_kit::assets::AllAssets;
 use gpui_kit::component::{Root, TitleBar, WindowExt as _};
 use gpui_kit::*;
+use std::borrow::Cow;
 
 use crate::state::AppState;
-use crate::ui::i18n::tf;
 use crate::ui::SapApp;
+use crate::ui::i18n::tf;
 
-/// 应用窗口尺寸：450×700，最小 450×650（最小宽 = 默认窗口宽）
-const WINDOW_WIDTH: f32 = 450.0;
-const WINDOW_HEIGHT: f32 = 700.0;
-const MIN_WIDTH: f32 = 450.0;
-const MIN_HEIGHT: f32 = 650.0;
-/// 启动时的最低窗口高度（记忆尺寸或默认尺寸低于该值时按此起，屏幕放不下自动钳制）
-const MIN_START_HEIGHT: f32 = 650.0;
+pub use sap_backend::storage::{app_data_dir as data_dir, preview_mode};
 
-/// 应用数据目录：exe 同目录下 data/（与 Tauri 版共享同一份数据）
-pub fn data_dir() -> std::path::PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| ".".into()))
-        .join("data")
+pub(crate) const APP_ICON_ASSET: &str = "brand/login-manager.png";
+
+struct AppAssets;
+
+impl AssetSource for AppAssets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path == APP_ICON_ASSET {
+            Ok(Some(Cow::Borrowed(include_bytes!("../icons/login-manager-v2.png"))))
+        } else {
+            AllAssets.load(path)
+        }
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        let mut assets = AllAssets.list(path)?;
+        if APP_ICON_ASSET.starts_with(path) {
+            assets.push(APP_ICON_ASSET.into());
+        }
+        Ok(assets)
+    }
+}
+
+fn window_title() -> &'static str {
+    if preview_mode() {
+        "SAP Login Manager - Preview"
+    } else {
+        "SAP Login Manager"
+    }
 }
 
 /// 单实例互斥（v1.5.1）：
@@ -41,15 +57,15 @@ pub fn data_dir() -> std::path::PathBuf {
 /// 返回的互斥句柄由 main 持有至进程结束（提前释放会让互斥失效）。
 #[cfg(windows)]
 fn enforce_single_instance() -> windows_sys::Win32::Foundation::HANDLE {
-    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE,
-        SW_SHOW,
+        FindWindowW, IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW, SetForegroundWindow,
+        ShowWindow,
     };
 
     // Local\ 前缀：会话内唯一（多用户会话互不干扰）
-    let mutex_name: Vec<u16> = "Local\\SAP Login Manager.SingleInstance\0"
+    let mutex_name: Vec<u16> = format!("Local\\{}.SingleInstance\0", window_title())
         .encode_utf16()
         .collect();
     // SAFETY: mutex_name 为 NUL 结尾 UTF-16 缓冲区；不继承句柄、安全属性
@@ -66,7 +82,7 @@ fn enforce_single_instance() -> windows_sys::Win32::Foundation::HANDLE {
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         // 唤起已有实例的主窗口（FindWindowW 按标题找，隐藏窗口也能找到；
         // 残留的窗口期僵尸实例没有窗口，找不到则直接退出）
-        let title: Vec<u16> = "SAP Login Manager\0".encode_utf16().collect();
+        let title: Vec<u16> = window_title().encode_utf16().chain([0]).collect();
         // SAFETY: title 为 NUL 结尾 UTF-16 缓冲区；hwnd 来自 FindWindowW 且
         // 已判空，ShowWindow/SetForegroundWindow 均为文档化窗口操作
         unsafe {
@@ -180,7 +196,7 @@ fn main() {
     let _single_instance_guard = enforce_single_instance();
 
     // AllAssets 嵌入完整 Lucide 图标目录（1830 个），供 assets::IconName 全量枚举使用
-    let app = gpui_kit::application().with_assets(AllAssets);
+    let app = gpui_kit::application().with_assets(AppAssets);
 
     app.run(|cx| {
         // 初始化组件库（必须最先调用）
@@ -192,76 +208,38 @@ fn main() {
         // 自启动设置开启时，按当前 exe 路径重写注册表 Run 键（路径自愈：
         // exe 移动/更新位置后注册表不再指向旧路径）
         #[cfg(windows)]
-        state::sync_auto_start_on_launch(&AppState::global(cx).store);
+        if !preview_mode() {
+            state::sync_auto_start_on_launch(&AppState::global(cx).store);
+        }
 
         // Windows 原生集成：托盘与全局热键拆开初始化（v5 Should #17）。
         // 托盘建成但热键被占用 → 只降级热键；托盘也失败 → 关闭到托盘失效，
         // 两种情况都必须给用户可见提示，不能只写 no-op warn。
         #[cfg(windows)]
-        let startup_notice: Option<String> = match native_integration::NativeIntegration::new() {
-            Ok(native) => {
-                let degraded = native.degraded_reason.clone();
-                AppState::global_mut(cx).native = Some(native);
-                degraded.map(|e| tf("全局热键注册失败：{e}。托盘菜单仍可唤回窗口。", &[&e]))
-            }
-            Err(e) => {
-                log::warn!("托盘初始化失败：{e}");
-                Some(tf("托盘初始化失败：{e}。关闭窗口将直接退出应用。", &[&e]))
+        let startup_notice: Option<String> = if preview_mode() {
+            None
+        } else {
+            match native_integration::NativeIntegration::new() {
+                Ok(native) => {
+                    let degraded = native.degraded_reason.clone();
+                    AppState::global_mut(cx).native = Some(native);
+                    degraded.map(|e| tf("全局热键注册失败：{e}。托盘菜单仍可唤回窗口。", &[&e]))
+                }
+                Err(e) => {
+                    log::warn!("托盘初始化失败：{e}");
+                    Some(tf("托盘初始化失败：{e}。关闭窗口将直接退出应用。", &[&e]))
+                }
             }
         };
         #[cfg(not(windows))]
         let startup_notice: Option<String> = None;
 
-        // 恢复保存的窗口位置与尺寸（默认 450×700，上次关闭时的尺寸自动记忆；
-        // 记忆高度低于 650 时按 650 起——界面元素增多后过低会频繁滚动，
-        // 仍会被钳制到屏幕工作区内，锁定后也可自由缩小）
-        let (saved_pos, saved_size) = window_state::load_window_bounds();
-
-        let window_size = saved_size
-            .map(|(w, h)| size(px(w as f32), px(h as f32)))
-            .unwrap_or_else(|| size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)));
-        let (win_w, win_h) = (
-            window_size.width.as_f32(),
-            window_size.height.as_f32().max(MIN_START_HEIGHT),
-        );
-        let bounds = match saved_pos {
-            Some(pos) => Bounds {
-                origin: point(px(pos.0 as f32), px(pos.1 as f32)),
-                size: window_size,
-            },
-            None => Bounds::centered(None, window_size, cx),
-        };
-
-        // 钳制窗口位置与尺寸到主显示器工作区内：保存的位置可能越界（如 y=-74 会把
-        // 标题栏和搜索框顶出屏幕外），保存的尺寸可能超出当前屏幕（更换显示器后）
-        let visible = cx.primary_display().map(|d| d.visible_bounds());
-        let bounds = match visible {
-            Some(vb) => {
-                let (vx, vy) = (vb.origin.x.as_f32(), vb.origin.y.as_f32());
-                let (vw, vh) = (vb.size.width.as_f32(), vb.size.height.as_f32());
-                let win_w = win_w.min(vw).max(MIN_WIDTH);
-                let win_h = win_h.min(vh).max(MIN_HEIGHT);
-                let max_x = (vx + vw - win_w).max(vx);
-                let max_y = (vy + vh - win_h).max(vy);
-                Bounds {
-                    origin: point(
-                        px(bounds.origin.x.as_f32().clamp(vx, max_x)),
-                        px(bounds.origin.y.as_f32().clamp(vy, max_y)),
-                    ),
-                    size: size(px(win_w), px(win_h)),
-                }
-            }
-            None => bounds,
-        };
-
-        let title = "SAP Login Manager".to_string();
+        let bounds = window_state::startup_bounds(cx);
+        let title = window_title();
         cx.spawn(async move |cx| {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(gpui_kit::Size {
-                    width: px(MIN_WIDTH),
-                    height: px(MIN_HEIGHT),
-                }),
+                window_min_size: Some(window_state::minimum_size(bounds.size)),
                 kind: WindowKind::Normal,
                 // Win11 Mica 材质：DWM 把桌面壁纸降饱和透进窗口（22H2+，Win10 自动回落不透明）。
                 // 需配合主题底色半透明（state.rs customize_theme_defaults 的 B3 alpha），
@@ -280,7 +258,7 @@ fn main() {
             window
                 .update(cx, |_, window, cx| {
                     window.activate_window();
-                    window.set_window_title(&title);
+                    window.set_window_title(title);
                     // v5 Must #1：init_store 读失败时 storage 层已禁止写盘，
                     // 必须把原因直接显示给用户（此前只有 no-op log::error）。
                     if let Some(err) = AppState::global(cx).store.init_error() {
@@ -293,35 +271,44 @@ fn main() {
                     if let Some(msg) = startup_notice.as_ref() {
                         window.push_notification(msg.clone(), cx);
                     }
-                    // 关闭前保存窗口位置与尺寸（下次启动按此恢复）
                     window.on_window_should_close(cx, |window, cx| {
-                        let bounds = window.bounds();
-                        window_state::save_window_bounds(
-                            f64::from(bounds.origin.x),
-                            f64::from(bounds.origin.y),
-                            f64::from(bounds.size.width),
-                            f64::from(bounds.size.height),
-                        );
-                        // 关闭窗口时最小化到托盘（对齐 Tauri 版行为）：
-                        // 设置开启则吞掉关闭请求、隐藏到托盘（点 X 不退出），
-                        // 托盘左键 / Ctrl+Shift+S / 托盘菜单"显示主窗口"可唤回
-                        #[cfg(windows)]
-                        {
-                            let app_state = AppState::global(cx);
-                            let close_to_tray = app_state.store.lock().settings.close_to_tray;
-                            // v5 Should #17：托盘初始化失败时绝不能吞掉关闭请求，
-                            // 否则「无窗口 + 无托盘 + 无热键」只能靠任务管理器退出。
-                            let tray_available = app_state.native.is_some();
-                            if close_to_tray && tray_available {
-                                native_integration::hide_main_window(window);
-                                return false;
-                            }
-                        }
-                        true
+                        crate::ui::can_close_window(window, cx) && should_close_window(window, cx)
                     });
                 })
                 .expect("failed to update window");
         })
         .detach();
     });
+}
+
+/// 已确认关窗时，沿用标题栏关闭按钮的保存与托盘行为。
+pub(crate) fn finish_window_close(window: &mut Window, cx: &mut App) {
+    if should_close_window(window, cx) {
+        window.remove_window();
+    }
+}
+
+/// 从“退出”菜单显式结束应用，即使设置了关窗后最小化到托盘。
+pub(crate) fn exit_window(window: &mut Window, cx: &mut App) {
+    if crate::ui::can_finish_window(window, cx, true) {
+        finish_window_exit(window, cx);
+    }
+}
+
+pub(crate) fn finish_window_exit(window: &mut Window, cx: &mut App) {
+    window_state::persist_current_bounds(window, cx);
+    cx.quit();
+}
+
+fn should_close_window(window: &mut Window, cx: &mut App) -> bool {
+    window_state::persist_current_bounds(window, cx);
+    #[cfg(windows)]
+    {
+        let state = AppState::global(cx);
+        if state.native.is_some() && state.store.lock().settings.close_to_tray {
+            native_integration::hide_main_window(window);
+            return false;
+        }
+    }
+    true
 }

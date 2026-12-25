@@ -14,7 +14,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// 转换失败或存在无法映射的字符（best-fit 替换）时回退为原始 UTF-8 字节。
 #[cfg(target_os = "windows")]
 fn utf8_to_ansi_bytes(s: &str) -> Vec<u8> {
-    use windows_sys::Win32::Globalization::{WideCharToMultiByte, CP_ACP, WC_NO_BEST_FIT_CHARS};
+    use windows_sys::Win32::Globalization::{CP_ACP, WC_NO_BEST_FIT_CHARS, WideCharToMultiByte};
     // UTF-8 -> UTF-16
     let wide: Vec<u16> = s.encode_utf16().collect();
     if wide.is_empty() {
@@ -70,11 +70,17 @@ pub enum SapAutomationError {
     LaunchFailed(String),
     #[error("SAP GUI 未找到")]
     NotFound,
+    #[error("为该连接指定的 SAP GUI 安装不可用，请在连接编辑页重新选择。")]
+    BoundGuiUnavailable,
+    #[error("连接缺少明确的服务器地址，请在编辑页补全连接参数。")]
+    MissingExplicitRoute,
 }
 
 /// SAP 自动登录参数
 pub struct SapLoginParams {
     pub connection_id: String,
+    /// Portable records use their own route even if SAP Logon has a matching name.
+    pub explicit_route: bool,
     pub client: String,
     pub username: String,
     pub password: String,
@@ -112,6 +118,7 @@ pub struct SapLoginParams {
     /// 用户设置中的 SAP 路径（可为安装目录或 saplogon.exe 完整路径）；
     /// None/空/无效则回落自动检测。优先级：用户设置 > 自动检测
     pub custom_sap_path: Option<String>,
+    pub bound_sap_gui_path: Option<String>,
 }
 
 /// 归一化用户设置路径：填目录则拼 exe 名，填 exe 直接用；只有文件实际存在才返回 Some。
@@ -133,6 +140,50 @@ pub fn resolve_custom_path(custom: Option<&str>, exe_name: &str) -> Option<Strin
         }
     }
     None
+}
+
+/// Validate a concrete launcher before using any credentials.
+pub fn validate_gui_launcher(path: &str) -> Result<std::path::PathBuf, SapAutomationError> {
+    let path = std::path::Path::new(path.trim());
+    let valid_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("sapshcut.exe"));
+    if path.is_absolute()
+        && valid_name
+        && path.is_file()
+        && path.with_file_name("sapgui.exe").is_file()
+    {
+        Ok(path.to_path_buf())
+    } else {
+        Err(SapAutomationError::BoundGuiUnavailable)
+    }
+}
+
+/// Offer the automatically detected installation alongside the manual file picker.
+pub fn detected_gui_launcher() -> Option<String> {
+    find_sapshcut()
+        .ok()
+        .filter(|path| validate_gui_launcher(path).is_ok())
+}
+
+/// Enumerate installed front ends without launching a process or using PATH entries.
+pub fn installed_gui_launchers() -> Vec<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        use std::collections::HashSet;
+        let mut seen = HashSet::new();
+        return sap_installation_candidates("sapshcut.exe")
+            .into_iter()
+            .flat_map(|path| validate_gui_launcher(&path.to_string_lossy()))
+            .filter(|path| {
+                let key = path.canonicalize().unwrap_or_else(|_| path.clone());
+                seen.insert(key.to_string_lossy().to_ascii_lowercase())
+            })
+            .collect();
+    }
+    #[cfg(not(windows))]
+    Vec::new()
 }
 
 /// 直接打开 SAP Logon（不带登录参数）
@@ -165,10 +216,13 @@ pub fn login_to_sap(params: &SapLoginParams) -> Result<(), SapAutomationError> {
     // 优先级：用户设置（目录或 exe 均可）> 自动检测。
     // 修复：此前登录链路完全不读设置中的 SAP Logon 路径，D 盘安装等
     // 自动检测失败的场景即使填了设置也不生效。
-    let sapshcut_path = match resolve_custom_path(params.custom_sap_path.as_deref(), "sapshcut.exe")
-    {
-        Some(p) => p,
-        None => find_sapshcut()?,
+    let sapshcut_path = if let Some(path) = &params.bound_sap_gui_path {
+        validate_gui_launcher(path)?.to_string_lossy().into_owned()
+    } else {
+        match resolve_custom_path(params.custom_sap_path.as_deref(), "sapshcut.exe") {
+            Some(path) => path,
+            None => find_sapshcut()?,
+        }
     };
     log::info!("sapshcut 路径: {}", sapshcut_path);
     log::info!(
@@ -208,23 +262,13 @@ pub fn login_to_sap(params: &SapLoginParams) -> Result<(), SapAutomationError> {
         args.push(Zeroizing::new(format!("-client={}", params.client)));
     }
 
-    // -sysname：SAP Logon 中保存的连接名称
-    if !params.connection_id.is_empty() {
-        args.push(Zeroizing::new(format!("-sysname={}", params.connection_id)));
-    }
-
-    // -gui：仅当没有 -sysname（无法从已保存连接解析路由）时才补充显式路由。
-    // 若已有 -sysname，则不传 -gui，与用户可用脚本保持一致，
-    // 同时避免超长路由字符串导致命令行超过 4000 字符上限。
-    if params.connection_id.is_empty() {
-        if let Some(gui_value) = build_gui_route(params) {
-            args.push(Zeroizing::new(format!("-gui={}", gui_value)));
-        }
+    if let Some(argument) = connection_argument(params)? {
+        args.push(Zeroizing::new(argument));
     }
 
     // SNC 参数：SSO 模式下不传 -snc_name/-snc_qop（SNC 信息从 SAP Logon 配置通过 -sysname 读取）
     // 仅在 SNC 启用且非 SSO 模式下显式传 SNC 参数
-    if params.snc_enabled && !params.snc_sso && !params.snc_name.is_empty() {
+    if params.snc_enabled && (!params.snc_sso || params.explicit_route) && !params.snc_name.is_empty() {
         args.push(Zeroizing::new(format!("-snc_name={}", params.snc_name)));
         if !params.snc_qop.is_empty() {
             args.push(Zeroizing::new(format!("-snc_qop={}", params.snc_qop)));
@@ -347,6 +391,23 @@ fn quote_value_part(arg: &str) -> String {
 
 /// 构建 -gui 路由字符串（直连 / 负载均衡 / SAProuter / SNC 无 SSO）。
 /// 返回 None 表示无显式服务器信息，此时依赖 -sysname 解析已保存的连接。
+fn connection_argument(params: &SapLoginParams) -> Result<Option<String>, SapAutomationError> {
+    if !params.explicit_route && !params.connection_id.is_empty() {
+        return Ok(Some(format!("-sysname={}", params.connection_id)));
+    }
+    if params.explicit_route {
+        let usable = match params.connection_type.as_str() {
+            "direct" => !params.app_server.trim().is_empty() && !params.system_number.trim().is_empty(),
+            "load_balancing" => !params.message_server.trim().is_empty() && !params.logon_group.trim().is_empty(),
+            _ => false,
+        };
+        if !usable {
+            return Err(SapAutomationError::MissingExplicitRoute);
+        }
+    }
+    Ok(build_gui_route(params).map(|value| format!("-gui={value}")))
+}
+
 fn build_gui_route(params: &SapLoginParams) -> Option<String> {
     let mut gui_value = String::new();
 
@@ -407,64 +468,71 @@ fn build_gui_route(params: &SapLoginParams) -> Option<String> {
     Some(gui_value)
 }
 
-/// 查找 SAP 可执行文件（公共逻辑）
-#[cfg(target_os = "windows")]
-fn find_sap_executable(exe_name: &str) -> Result<String, SapAutomationError> {
+#[cfg(windows)]
+fn sap_installation_candidates(exe_name: &str) -> Vec<std::path::PathBuf> {
     use std::path::PathBuf;
-    use winreg::enums::*;
-    use winreg::RegKey;
+    use winreg::{RegKey, enums::*};
 
-    // 1. 尝试从注册表查找 SAP 安装路径（多个可能的注册表位置）
+    let mut candidates = Vec::new();
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    let reg_paths = [
-        r"Software\SAP\SAPLogon",
-        r"SOFTWARE\WOW6432Node\SAP\SAPLogon",
-        r"Software\SAP\SAPGUI",
-        r"SOFTWARE\WOW6432Node\SAP\SAPGUI",
-        r"Software\SAP\SAP Frontend",
-        // SAP GUI 7.50+/8.x 标准键：SAPGUIReleaseDirectory 指向安装目录
-        //（无论装在 C 盘还是 D 盘自定义路径，安装器都会写这里）
-        r"Software\SAP\SAP Shared",
-        r"SOFTWARE\WOW6432Node\SAP\SAP Shared",
-    ];
-
-    for reg_path in &reg_paths {
-        if let Ok(sap_key) = hklm.open_subkey(reg_path) {
-            // 尝试多个可能的路径字段名
-            for field in &[
-                "Path",
-                "InstallPath",
-                "SapGuiPath",
-                "ExePath",
-                "SAPGUIReleaseDirectory",
-            ] {
-                if let Ok(path) = sap_key.get_value::<String, _>(field) {
-                    let exe = PathBuf::from(&path).join(exe_name);
-                    if exe.exists() {
-                        return Ok(exe.to_string_lossy().to_string());
+    for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
+        for registry_path in [
+            r"Software\SAP\SAPLogon",
+            r"Software\SAP\SAPGUI",
+            r"Software\SAP\SAP Frontend",
+            r"Software\SAP\SAP Shared",
+        ] {
+            if let Ok(key) = hklm.open_subkey_with_flags(registry_path, KEY_READ | view) {
+                for field in [
+                    "Path",
+                    "InstallPath",
+                    "SapGuiPath",
+                    "ExePath",
+                    "SAPGUIReleaseDirectory",
+                ] {
+                    if let Ok(value) = key.get_value::<String, _>(field) {
+                        let location = PathBuf::from(value.trim().trim_matches('"'));
+                        if !location.is_absolute() {
+                            continue;
+                        }
+                        let dir = if location
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+                        {
+                            location.parent().unwrap_or(&location)
+                        } else {
+                            &location
+                        };
+                        candidates.push(dir.join(exe_name));
                     }
                 }
             }
         }
     }
-
-    // 2. 常见安装路径（扩展搜索范围）
-    let common_paths = [
-        r"C:\Program Files\SAP\FrontEnd\SAPgui",
-        r"C:\Program Files (x86)\SAP\FrontEnd\SAPgui",
-        r"C:\Program Files\SAP\SAPGUI",
-        r"C:\Program Files (x86)\SAP\SAPGUI",
-        r"C:\Program Files\SAP\FrontEnd",
-        r"C:\Program Files (x86)\SAP\FrontEnd",
-        // 用户安装路径
-        r"C:\Users\Public\SAP\FrontEnd\SAPgui",
-    ];
-
-    for dir in &common_paths {
-        let exe = PathBuf::from(dir).join(exe_name);
-        if exe.exists() {
-            return Ok(exe.to_string_lossy().to_string());
+    for variable in [
+        "ProgramW6432",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "PUBLIC",
+    ] {
+        if let Some(value) = std::env::var_os(variable) {
+            let program_dir = PathBuf::from(value);
+            for subdir in [r"SAP\FrontEnd\SAPgui", r"SAP\SAPGUI", r"SAP\FrontEnd"] {
+                candidates.push(program_dir.join(subdir).join(exe_name));
+            }
         }
+    }
+    candidates
+}
+
+/// 查找 SAP 可执行文件（公共逻辑）
+#[cfg(windows)]
+fn find_sap_executable(exe_name: &str) -> Result<String, SapAutomationError> {
+    if let Some(path) = sap_installation_candidates(exe_name)
+        .into_iter()
+        .find(|path| path.is_file())
+    {
+        return Ok(path.to_string_lossy().into_owned());
     }
 
     // 3. 使用 WHERE 命令搜索 PATH 环境变量

@@ -12,22 +12,24 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
 use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
-    h_flex, v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _,
+    h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use std::collections::HashSet;
+use sap_cmd::{LandscapeRowKey, LandscapeStatus, landscape_row_key as row_key};
+use std::collections::{HashMap, HashSet};
 
 use sap_backend::commands::sap as sap_cmd;
 use sap_backend::models::SapConnection;
 
 use crate::state::AppState;
 
-use super::main_page::MainPage;
 use super::SapApp;
+use super::main_page::MainPage;
 
 /// 导入表格委托
 struct ImportTableDelegate {
@@ -37,10 +39,10 @@ struct ImportTableDelegate {
     filter: String,
     /// 可见连接（过滤后）
     visible: Vec<SapConnection>,
-    /// 已导入的连接名（禁选）
-    existing: HashSet<String>,
-    /// 勾选的连接名
-    selected: HashSet<String>,
+    /// 每条连接的预览状态
+    existing: HashMap<LandscapeRowKey, LandscapeStatus>,
+    /// 勾选的连接标识
+    selected: HashSet<LandscapeRowKey>,
 }
 
 impl ImportTableDelegate {
@@ -49,13 +51,27 @@ impl ImportTableDelegate {
             connections: Vec::new(),
             filter: String::new(),
             visible: Vec::new(),
-            existing: HashSet::new(),
+            existing: HashMap::new(),
             selected: HashSet::new(),
         }
     }
 
     /// 设置数据（保留当前过滤词）
-    fn set_data(&mut self, connections: Vec<SapConnection>, existing: HashSet<String>) {
+    fn set_data(
+        &mut self,
+        connections: Vec<SapConnection>,
+        existing: HashMap<LandscapeRowKey, LandscapeStatus>,
+    ) {
+        // An unchecked eligible row is an explicit exclusion for as long as it stays eligible.
+        self.selected = existing
+            .iter()
+            .filter(|(key, status)| {
+                **status == LandscapeStatus::New
+                    && (self.existing.get(*key) != Some(&LandscapeStatus::New)
+                        || self.selected.contains(*key))
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
         self.existing = existing;
         self.refilter(connections);
     }
@@ -78,6 +94,11 @@ impl ImportTableDelegate {
                 let ws = c.workspace_name.clone().unwrap_or_default();
                 let desc = c.description.clone().unwrap_or_default();
                 c.name.to_lowercase().contains(&q)
+                    || c.system_id
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_lowercase()
+                        .contains(&q)
                     || ws.to_lowercase().contains(&q)
                     || desc.to_lowercase().contains(&q)
             })
@@ -87,12 +108,22 @@ impl ImportTableDelegate {
     }
 
     /// 可选行（可见且未导入）
-    fn selectable_names(&self) -> Vec<String> {
+    fn selectable_names(&self) -> Vec<LandscapeRowKey> {
         self.visible
             .iter()
-            .map(|c| c.name.clone())
-            .filter(|n| !self.existing.contains(n))
+            .map(row_key)
+            .filter(|key| self.existing.get(key) == Some(&LandscapeStatus::New))
             .collect()
+    }
+
+    fn single_candidate(&self) -> bool {
+        self.selected.len() == 1
+            && self
+                .existing
+                .values()
+                .filter(|status| **status == LandscapeStatus::New)
+                .count()
+                == 1
     }
 
     /// 全选 / 取消全选（仅可选行）
@@ -115,7 +146,7 @@ impl ImportTableDelegate {
     fn take_selected(&self) -> Vec<SapConnection> {
         self.connections
             .iter()
-            .filter(|c| self.selected.contains(&c.name))
+            .filter(|c| self.selected.contains(&row_key(c)))
             .cloned()
             .collect()
     }
@@ -133,27 +164,27 @@ impl TableDelegate for ImportTableDelegate {
     fn column(&self, ix: usize, _: &App) -> Column {
         match ix {
             0 => Column::new("check", "")
-                .width(px(30.))
+                .width(px(48.))
                 .text_center()
                 .selectable(false)
                 .resizable(false)
                 .movable(false)
                 .p_0(),
             1 => Column::new("name", t("连接名"))
-                .width(px(150.))
+                .width(px(188.))
                 .min_width(px(100.))
                 .max_width(px(280.)),
             2 => Column::new("sysid", t("系统"))
-                .width(px(50.))
+                .width(px(64.))
                 .movable(false),
-            3 => Column::new("sysnr", t("实例号"))
-                .width(px(56.))
+            3 => Column::new("workspace", t("工作空间"))
+                .width(px(122.))
                 .movable(false),
             4 => Column::new("server", t("服务器"))
-                .width(px(140.))
+                .width(px(179.))
                 .movable(false),
-            _ => Column::new("desc", t("描述"))
-                .width(px(170.))
+            _ => Column::new("status", t("状态"))
+                .width(px(135.))
                 .movable(false),
         }
     }
@@ -174,6 +205,10 @@ impl TableDelegate for ImportTableDelegate {
                 .justify_center()
                 .child(
                     Checkbox::new("import-check-all")
+                        .accessibility_label(t("全选 / 取消全选"))
+                        .tooltip(t("全选 / 取消全选"))
+                        .large()
+                        .disabled(selectable.is_empty())
                         .checked(all_selected)
                         .on_click(cx.listener(|table, _, _, cx| {
                             table.delegate_mut().toggle_select_all(cx);
@@ -193,26 +228,34 @@ impl TableDelegate for ImportTableDelegate {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> Stateful<Div> {
-        // 行身份用连接名（领域 ID）——搜索过滤会重排 visible，索引 id 会让
-        // 选中底色/点击状态错位到别的行（编码规范「Stable identity」）
+        // Keep the element identity stable when search changes the visible indices.
         let row = self.visible.get(row_ix);
-        let name = row.map(|c| c.name.clone()).unwrap_or_default();
-        let checked = row.is_some_and(|c| self.selected.contains(&c.name));
-        let exists = row.is_some_and(|c| self.existing.contains(&c.name));
+        let Some(row) = row else {
+            return div().id("missing-import-row");
+        };
+        let key = row_key(row);
+        let checked = self.selected.contains(&key);
+        let exists = self.existing.get(&key) != Some(&LandscapeStatus::New);
+        let stable_row = self
+            .connections
+            .iter()
+            .position(|connection| row_key(connection) == key)
+            .unwrap_or(row_ix);
         let sel_bg = {
             let mut c = cx.theme().primary;
             c.a = 0.08;
             c
         };
         div()
-            .id(format!("import-row-{}", name))
+            .id(("import-row", stable_row))
+            .border_b_1()
+            .border_color(cx.theme().border)
             .when(checked && !exists, |this| this.bg(sel_bg))
             .when(!exists, |this| {
-                let name = name.clone();
                 this.on_click(cx.listener(move |table, _, _, cx| {
                     let d = table.delegate_mut();
-                    if !d.selected.remove(&name) {
-                        d.selected.insert(name.clone());
+                    if !d.selected.remove(&key) {
+                        d.selected.insert(key.clone());
                     }
                     cx.notify();
                 }))
@@ -227,7 +270,11 @@ impl TableDelegate for ImportTableDelegate {
         // 恢复建议：无过滤时指路设置项；有过滤时提示清空搜索
         let (empty_hint, has_filter) = if self.filter.is_empty() {
             (
-                t("检查 SAP Logon 是否已安装，或在设置中手动指定路径"),
+                if crate::preview_mode() {
+                    t("可手动添加测试连接，或提供预览配置后重新读取。")
+                } else {
+                    t("请在 SAP Logon 中确认已配置连接，再重新读取，或手动添加。")
+                },
                 false,
             )
         } else {
@@ -251,7 +298,12 @@ impl TableDelegate for ImportTableDelegate {
                     .child(if has_filter {
                         t("未找到匹配的连接").to_string()
                     } else {
-                        t("未找到本机 SAP 连接").to_string()
+                        t(if crate::preview_mode() {
+                            "预览数据中没有连接"
+                        } else {
+                            "未找到本机 SAP 连接"
+                        })
+                        .to_string()
                     }),
             )
             .child(
@@ -275,12 +327,22 @@ impl TableDelegate for ImportTableDelegate {
             return div().into_any_element();
         };
         let name = conn.name.clone();
+        let key = row_key(conn);
+        let status = self
+            .existing
+            .get(&key)
+            .unwrap_or(&LandscapeStatus::Incomplete);
 
         match col_ix {
             // 勾选
             0 => {
-                let checked = self.selected.contains(&name);
-                let exists = self.existing.contains(&name);
+                let stable_row = self
+                    .connections
+                    .iter()
+                    .position(|connection| row_key(connection) == key)
+                    .unwrap_or(row_ix);
+                let checked = self.selected.contains(&key);
+                let exists = status != &LandscapeStatus::New;
                 h_flex()
                     .size_full()
                     .items_center()
@@ -289,15 +351,17 @@ impl TableDelegate for ImportTableDelegate {
                         cx.stop_propagation();
                     })
                     .child(
-                        Checkbox::new(format!("import-check-{name}"))
+                        Checkbox::new(("import-check", stable_row))
+                            .accessibility_label(name)
+                            .large()
                             .checked(checked)
                             .disabled(exists)
                             .on_click(cx.listener(move |table, checked: &bool, _, cx| {
                                 let d = table.delegate_mut();
                                 if *checked {
-                                    d.selected.insert(name.clone());
+                                    d.selected.insert(key.clone());
                                 } else {
-                                    d.selected.remove(&name);
+                                    d.selected.remove(&key);
                                 }
                                 cx.notify();
                             })),
@@ -306,7 +370,7 @@ impl TableDelegate for ImportTableDelegate {
             }
             // 连接名：仅名称（已导入行文字弱化，可导入性由勾选框禁用体现）
             1 => {
-                let exists = self.existing.contains(&name);
+                let exists = status != &LandscapeStatus::New;
                 h_flex()
                     .size_full()
                     .items_center()
@@ -327,12 +391,49 @@ impl TableDelegate for ImportTableDelegate {
             }
             // 系统
             2 => cell_text(conn.system_id.clone().unwrap_or_default(), cx),
-            // 实例号
-            3 => cell_text(conn.system_number.clone().unwrap_or_default(), cx),
-            // 服务器
-            4 => cell_text(conn.server.clone().unwrap_or_default(), cx),
-            // 描述
-            _ => cell_text(conn.description.clone().unwrap_or_default(), cx),
+            3 => cell_text(
+                conn.workspace_name
+                    .clone()
+                    .or_else(|| conn.source_file.clone())
+                    .unwrap_or_default(),
+                cx,
+            ),
+            4 => cell_text(
+                sap_cmd::landscape_target_summary(&sap_cmd::landscape_draft(conn)),
+                cx,
+            ),
+            _ => {
+                if let LandscapeStatus::Conflict { saved_target } = status {
+                    let detail = tf(
+                        "已保存目标为 {target}。请在连接列表核对原记录。",
+                        &[saved_target],
+                    );
+                    return Button::new(("import-conflict", row_ix))
+                        .small()
+                        .label(t("查看冲突"))
+                        .on_click(move |_, window, cx| {
+                            super::show_operation_error(
+                                window,
+                                cx,
+                                t("目标变化，需核对"),
+                                detail.clone(),
+                                t("现有连接和账号已保留。"),
+                            )
+                        })
+                        .into_any_element();
+                }
+                cell_text(
+                    t(match status {
+                        LandscapeStatus::New => "可添加",
+                        LandscapeStatus::Existing => "已添加",
+                        LandscapeStatus::SourceConflict => "来源目标冲突",
+                        LandscapeStatus::Incomplete => "目标信息不完整",
+                        LandscapeStatus::Conflict { .. } => "目标变化，需核对",
+                    })
+                    .into(),
+                    cx,
+                )
+            }
         }
     }
 }
@@ -362,19 +463,45 @@ pub struct SapImportPage {
     /// 备份/BAT 导入子面板（首次切到对应来源时惰性创建）
     backup_panel: Option<Entity<super::BackupImportPanel>>,
     loading: bool,
-    error: Option<String>,
     /// v5 Should #8：部分 Landscape 文件解析失败的原因（不阻断导入，但可见）
     warnings: Option<String>,
+    gui_count: Option<usize>,
+    committing: bool,
+    legacy: bool,
     /// 导入表格
     table: Entity<TableState<ImportTableDelegate>>,
     filter_input: Entity<InputState>,
     _filter_subscription: Subscription,
+    _table_subscription: Subscription,
 }
 
 impl SapImportPage {
     pub fn new(
         weak_main: WeakEntity<MainPage>,
         weak_app: WeakEntity<SapApp>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::create(weak_main, weak_app, false, window, cx)
+    }
+
+    pub(super) fn new_legacy(
+        weak_main: WeakEntity<MainPage>,
+        weak_app: WeakEntity<SapApp>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::create(weak_main, weak_app, true, window, cx)
+    }
+
+    pub(super) fn is_committing(&self) -> bool {
+        self.committing
+    }
+
+    fn create(
+        weak_main: WeakEntity<MainPage>,
+        weak_app: WeakEntity<SapApp>,
+        legacy: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -401,19 +528,28 @@ impl SapImportPage {
                 }
             });
 
+        let _table_subscription = cx.observe(&table, |_, _, cx| cx.notify());
+
         let mut page = Self {
             weak_main,
             weak_app,
             source: super::ImportSource::SapConfig,
             backup_panel: None,
             loading: false,
-            error: None,
             warnings: None,
+            gui_count: None,
+            committing: false,
+            legacy,
             table,
             filter_input,
             _filter_subscription,
+            _table_subscription,
         };
-        page.load_sap_connections(window, cx);
+        if legacy {
+            page.switch_source(super::ImportSource::Backup, window, cx);
+        } else {
+            page.load_sap_connections(window, cx);
+        }
         page
     }
 
@@ -425,43 +561,46 @@ impl SapImportPage {
             return;
         }
         self.loading = true;
-        self.error = None;
         self.warnings = None;
         cx.notify();
 
         let store = AppState::global(cx).store.clone();
+        let preview = crate::preview_mode().then(|| crate::data_dir().join("SAPUILandscape.xml"));
         cx.spawn_in(window, async move |this, window| {
             let result = window
                 .background_executor()
-                .spawn(async move { sap_cmd::get_sap_connections_with_errors() })
+                .spawn(async move {
+                    if let Some(path) = preview {
+                        let (connections, errors) =
+                            sap_backend::sap_parser::scan_preview_landscape(&path);
+                        (connections, errors, 0)
+                    } else {
+                        sap_backend::sap_parser::discover_sap_logon()
+                    }
+                })
                 .await;
 
-            let existing: HashSet<String> = {
-                let s = store.lock();
-                s.credentials
-                    .iter()
-                    .map(|c| c.connection_id.clone())
-                    .collect()
-            };
-
-            _ = this.update_in(window, |page: &mut SapImportPage, _, cx| {
+            _ = this.update_in(window, |page: &mut SapImportPage, window, cx| {
                 page.loading = false;
-                match result {
-                    Ok((conns, errs)) => {
-                        page.table.update(cx, |t, cx| {
-                            t.delegate_mut().set_data(conns, existing);
-                            t.refresh(cx);
-                        });
-                        // v5 Should #8：部分失败不再被静默丢弃
-                        page.warnings = if errs.is_empty() {
-                            None
-                        } else {
-                            Some(errs.join("；"))
-                        };
-                    }
-                    Err(e) => {
-                        page.error = Some(e.to_string());
-                    }
+                let (conns, errs, gui_count) = result;
+                page.gui_count = Some(gui_count);
+                let existing = sap_cmd::landscape_preview(&conns, &store.lock().credentials);
+                if !conns.is_empty() || errs.is_empty() {
+                    page.table.update(cx, |t, cx| {
+                        t.delegate_mut().set_data(conns, existing);
+                        t.refresh(cx);
+                    });
+                }
+                page.warnings = (!errs.is_empty()).then(|| errs.join("；"));
+                // If the panel was closed while reading, its weak entity can no longer be updated.
+                if let Some(message) = page.warnings.as_ref() {
+                    super::show_operation_error(
+                        window,
+                        cx,
+                        t("SAP 配置读取未完成"),
+                        message.chars().take(400).collect(),
+                        t("可使用已读到的连接，或检查配置后重新读取。"),
+                    );
                 }
                 cx.notify();
             });
@@ -477,10 +616,6 @@ impl SapImportPage {
         cx: &mut Context<Self>,
     ) {
         self.source = source;
-        // v5 Consider #25：切回 SAP 配置时若上次读取失败，自动重试而不是停留在终态错误
-        if source == super::ImportSource::SapConfig && self.error.is_some() {
-            self.load_sap_connections(window, cx);
-        }
         if source != super::ImportSource::SapConfig && self.backup_panel.is_none() {
             let pw_state = cx.new(|cx| {
                 InputState::new(window, cx)
@@ -500,7 +635,20 @@ impl SapImportPage {
 
     /// 执行导入
     fn do_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let conns = self.table.read(cx).delegate().take_selected();
+        if self.loading || self.committing {
+            return;
+        }
+        let delegate = self.table.read(cx).delegate();
+        let conns = delegate.take_selected();
+        if let [conn] = conns.as_slice() {
+            if delegate.single_candidate() {
+                let draft = sap_cmd::landscape_draft(conn);
+                if let Some(app) = self.weak_app.upgrade() {
+                    app.update(cx, |app, cx| app.open_landscape_draft(draft, window, cx));
+                }
+                return;
+            }
+        }
         if conns.is_empty() {
             window.push_notification(t("请先勾选要导入的连接"), cx);
             return;
@@ -509,7 +657,7 @@ impl SapImportPage {
         let store = AppState::global(cx).store.clone();
         let weak_main = self.weak_main.clone();
         let weak_app = self.weak_app.clone();
-        self.loading = true;
+        self.committing = true;
         cx.notify();
 
         cx.spawn_in(window, async move |this, window| {
@@ -519,27 +667,19 @@ impl SapImportPage {
                 .await;
 
             _ = this.update_in(window, |page: &mut SapImportPage, window, cx| {
-                page.loading = false;
+                page.committing = false;
                 match result {
-                    Ok(n) if n > 0 => {
-                        // 面板模式：直接关面板返回主界面（面板无 dialog，close_dialog 无效）
-                        if let Some(app) = weak_app.upgrade() {
-                            app.update(cx, |app, cx| app.close_panel_impl(cx));
-                        }
-                        window.push_notification(
-                            tf("已导入 {n} 个连接，请编辑填写账户密码", &[&n.to_string()]),
-                            cx,
-                        );
+                    Ok(result) => {
                         if let Some(main) = weak_main.upgrade() {
                             main.update(cx, |p, cx| p.refresh(cx));
                         }
+                        if let Some(app) = weak_app.upgrade() {
+                            app.update(cx, |app, cx| app.close_panel_impl(cx));
+                        }
+                        window.push_notification(tf("已添加 {added} 个连接，跳过 {skipped} 个。缺少登录信息的连接可点补全。",
+                            &[&result.added.to_string(), &result.skipped.to_string()]), cx);
                     }
-                    Ok(_) => {
-                        window.push_notification(t("所选连接均已导入"), cx);
-                    }
-                    Err(e) => {
-                        window.push_notification(tf("导入失败：{e}", &[&e.to_string()]), cx);
-                    }
+                    Err(e) => super::show_operation_error(window, cx, t("导入失败"), e.to_string(), t("请检查提示后重试，当前选择仍保留。")),
                 }
                 cx.notify();
             });
@@ -552,7 +692,7 @@ impl Render for SapImportPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let selected_count = self.table.read(cx).delegate().selected.len();
 
-        let body = if self.loading {
+        let body = if self.loading || self.committing {
             v_flex()
                 .id("import-loading")
                 .flex_1()
@@ -565,90 +705,78 @@ impl Render for SapImportPage {
                     div()
                         .text_size(px(super::tokens::TS_BASE))
                         .text_color(cx.theme().muted_foreground)
-                        .child(t("正在读取本机 SAP 配置…")),
-                )
-                .into_any_element()
-        } else if let Some(ref err) = self.error {
-            v_flex()
-                .id("import-error")
-                .flex_1()
-                .min_h_0()
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .child(
-                    Icon::new(IconName::FileText)
-                        .size_8()
-                        .text_color(cx.theme().muted_foreground),
-                )
-                .child(
-                    div()
-                        .text_center()
-                        .text_size(px(super::tokens::TS_BASE))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(tf("读取 SAP 配置失败：{err}", &[&err.to_string()])),
-                )
-                .child(
-                    // v5 Consider #25：错误页提供重试入口，不必关掉整个导入面板重开
-                    Button::new("import-retry")
-                        .primary()
-                        .label(t("重新读取"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.load_sap_connections(window, cx);
+                        .child(t(if self.committing {
+                            "正在保存所选连接…"
+                        } else {
+                            "正在读取本机 SAP 配置…"
                         })),
                 )
                 .into_any_element()
         } else {
-            let total = self.table.read(cx).delegate().visible.len();
+            let result_count = self.table.read(cx).delegate().visible.len();
+            let table_height = 37. + 36. * result_count.clamp(3, 10) as f32;
             v_flex()
-                .id("import-table-box")
                 .flex_1()
                 .min_h_0()
-                .rounded_lg()
-                .border_1()
-                .border_color(cx.theme().border)
-                .overflow_hidden()
-                .bg(cx.theme().sidebar)
-                // v5 Should #8：部分文件解析失败时显式提示「列表可能不完整」
-                .when_some(self.warnings.clone(), |this, w| {
+                .gap_3()
+                .when_some(self.warnings.clone(), |this, warning| {
                     this.child(
                         div()
                             .id("import-partial-warning")
-                            .px_2()
-                            .py_1()
                             .text_size(px(super::tokens::TS_SM))
                             .text_color(cx.theme().danger)
-                            .child(tf("部分配置读取失败，列表可能不完整：{e}", &[&w])),
+                            .child(tf(
+                                "部分配置读取失败，列表可能不完整：{e}",
+                                &[&warning.chars().take(160).collect::<String>()],
+                            )),
                     )
                 })
-                // 过滤 + 计数
                 .child(
                     h_flex()
                         .flex_none()
                         .items_center()
-                        .gap_2()
-                        .px_2()
-                        .py_2()
-                        .border_b_1()
-                        .border_color(cx.theme().border)
+                        .gap_3()
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(Input::new(&self.filter_input).small()),
+                                .child(Input::new(&self.filter_input)),
                         )
                         .child(
                             div()
+                                .flex_none()
                                 .text_size(px(super::tokens::TS_SM))
                                 .text_color(cx.theme().muted_foreground)
-                                .child(tf("{total} 个连接", &[&total.to_string()])),
+                                .child(tf("{total} 个连接", &[&result_count.to_string()])),
+                        )
+                        .child(
+                            Button::new("import-refresh")
+                                .outline()
+                                .label(t("重新读取"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.load_sap_connections(window, cx)
+                                })),
                         ),
                 )
                 .child(
                     div()
+                        .id("import-table-box")
                         .flex_1()
                         .min_h_0()
-                        .child(DataTable::new(&self.table).with_size(px(30.))),
+                        .max_h(px(table_height))
+                        .when(result_count > 0, |table_box| {
+                            table_box
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(cx.theme().border)
+                        })
+                        .overflow_hidden()
+                        .child(
+                            DataTable::new(&self.table)
+                                .bordered(false)
+                                .header_row_height(px(36.))
+                                .with_size(px(36.)),
+                        ),
                 )
                 .into_any_element()
         };
@@ -659,51 +787,56 @@ impl Render for SapImportPage {
         v_flex()
             .absolute()
             .inset_0()
-            .p_3()
-            .gap_2()
-            // 顶部：导入来源三段滑块（与导出面板同款样式）
-            .child(
-                h_flex()
-                    .bg(cx.theme().secondary)
-                    .rounded_md()
-                    .p(px(2.))
-                    .gap(px(2.))
-                    .child(
-                        super::segmented_item("import-src-sap", t("SAP 配置"), is_sap, cx)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.switch_source(super::ImportSource::SapConfig, window, cx);
-                            })),
-                    )
-                    .child(
-                        super::segmented_item(
-                            "import-src-backup",
-                            t("备份 JSON 文件"),
-                            is_backup,
-                            cx,
+            .px_5()
+            .py_4()
+            .gap_3()
+            .when(self.legacy, |this| {
+                this.child(
+                    h_flex()
+                        .bg(cx.theme().secondary)
+                        .rounded_md()
+                        .p(px(2.))
+                        .gap(px(2.))
+                        .child(
+                            super::segmented_item(
+                                "import-src-backup",
+                                t("备份 JSON 文件"),
+                                is_backup,
+                                cx,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.switch_source(super::ImportSource::Backup, window, cx)
+                                },
+                            )),
                         )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.switch_source(super::ImportSource::Backup, window, cx);
-                        })),
-                    )
-                    .child(
-                        super::segmented_item(
-                            "import-src-bat",
-                            t("BAT 脚本"),
-                            !is_sap && !is_backup,
-                            cx,
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.switch_source(super::ImportSource::Bat, window, cx);
-                        })),
-                    ),
-            )
+                        .child(
+                            super::segmented_item("import-src-bat", t("BAT 脚本"), !is_backup, cx)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.switch_source(super::ImportSource::Bat, window, cx)
+                                })),
+                        ),
+                )
+            })
             // SAP 配置来源的说明
             .when(is_sap, |this| {
                 this.child(
                     div()
                         .text_size(px(super::tokens::TS_BASE))
                         .text_color(cx.theme().muted_foreground)
-                        .child(t("读取本机 SAP Logon 连接，按 Workspace 自动分组。导入后请编辑填写账户与密码。")),
+                        .child(match self.gui_count {
+                            _ if crate::preview_mode() => {
+                                t("预览模式仅使用隔离的示例配置。请正常启动以读取本机 SAP Logon。")
+                                    .to_string()
+                            }
+                            Some(0) => t("未检测到 SAP GUI。登录前请安装，或在高级设置中指定。")
+                                .to_string(),
+                            Some(count) => tf(
+                                "已检测到 {n} 个 SAP GUI 安装。缺少集团和账号时可稍后补全。",
+                                &[&count.to_string()],
+                            ),
+                            None => t("正在检测本机 SAP GUI 和 SAP Logon 连接…").into(),
+                        }),
                 )
             })
             // 主体：SAP 配置表格 / 备份与 BAT 子面板（子面板自带确认按钮）
@@ -719,21 +852,38 @@ impl Render for SapImportPage {
             .when(is_sap, |this| {
                 this.child(
                     h_flex()
-                        .justify_end()
+                        .flex_none()
+                        .items_center()
                         .gap_2()
-                        .pt_2()
+                        .pt_3()
                         .border_t_1()
                         .border_color(cx.theme().border)
                         .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(super::tokens::TS_SM))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(tf("已选 {count}", &[&selected_count.to_string()])),
+                        )
+                        .child(
+                            Button::new("import-manual")
+                                .disabled(self.committing)
+                                .label(t("手动添加"))
+                                .on_click(|_, window, cx| {
+                                    super::open_credential_panel(None, window, cx)
+                                }),
+                        )
+                        .child(
                             Button::new("import-cancel")
+                                .disabled(self.committing)
                                 .label(t("取消"))
                                 .on_click({
                                     let weak_app = self.weak_app.clone();
                                     move |_, _, cx| {
                                         if let Some(app) = weak_app.upgrade() {
-                                            app.update(cx, |app, cx| {
-                                                app.close_panel_impl(cx)
-                                            });
+                                            app.update(cx, |app, cx| app.close_panel_impl(cx));
                                         }
                                     }
                                 }),
@@ -741,16 +891,83 @@ impl Render for SapImportPage {
                         .child(
                             Button::new("import-confirm")
                                 .primary()
-                                .disabled(selected_count == 0 || self.loading)
-                                .label(tf(
-                                    "导入 {selected_count} 项",
-                                    &[&selected_count.to_string()],
-                                ))
+                                .disabled(selected_count == 0 || self.loading || self.committing)
+                                .label(if self.table.read(cx).delegate().single_candidate() {
+                                    t("确认登录信息").into()
+                                } else {
+                                    tf("导入 {selected_count} 项", &[&selected_count.to_string()])
+                                })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.do_import(window, cx);
                                 })),
                         ),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::{ImportTableDelegate, LandscapeStatus, SapConnection, row_key};
+    use std::collections::HashMap;
+
+    fn connection(id: &str) -> SapConnection {
+        serde_json::from_value(serde_json::json!({"name": id, "uuid": id})).unwrap()
+    }
+
+    #[test]
+    fn initial_read_checks_all_eligible_rows() {
+        let mut table = ImportTableDelegate::new();
+        let new_a = connection("A");
+        let new_b = connection("B");
+        let existing = connection("C");
+        let conflict = connection("D");
+        let statuses = HashMap::from([
+            (row_key(&new_a), LandscapeStatus::New),
+            (row_key(&new_b), LandscapeStatus::New),
+            (row_key(&existing), LandscapeStatus::Existing),
+            (row_key(&conflict), LandscapeStatus::SourceConflict),
+        ]);
+        table.set_data(vec![new_a, new_b, existing, conflict], statuses);
+        let selected: Vec<_> = table
+            .take_selected()
+            .into_iter()
+            .map(|conn| conn.name)
+            .collect();
+        assert_eq!(selected, ["A", "B"]);
+    }
+
+    #[test]
+    fn reread_keeps_exclusions_and_selects_newly_eligible_rows() {
+        let mut table = ImportTableDelegate::new();
+        let excluded = connection("A");
+        let removed = connection("B");
+        let now_eligible = connection("C");
+        let new = connection("D");
+        table.set_data(
+            vec![excluded.clone(), removed.clone(), now_eligible.clone()],
+            HashMap::from([
+                (row_key(&excluded), LandscapeStatus::New),
+                (row_key(&removed), LandscapeStatus::New),
+                (row_key(&now_eligible), LandscapeStatus::Incomplete),
+            ]),
+        );
+        table.selected.remove(&row_key(&excluded));
+        table.set_filter("D".into());
+        table.set_data(
+            vec![new.clone(), now_eligible.clone(), excluded.clone()],
+            HashMap::from([
+                (row_key(&new), LandscapeStatus::New),
+                (row_key(&now_eligible), LandscapeStatus::New),
+                (row_key(&excluded), LandscapeStatus::New),
+            ]),
+        );
+        assert_eq!(table.visible.len(), 1);
+        let selected: Vec<_> = table
+            .take_selected()
+            .into_iter()
+            .map(|conn| conn.name)
+            .collect();
+        assert_eq!(selected, ["D", "C"]);
     }
 }

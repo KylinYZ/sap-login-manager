@@ -17,6 +17,7 @@ fn poisoned(e: impl std::fmt::Display) -> CommandError {
 fn preserve_unmanaged_fields(credential: &mut Credential, existing: &Credential) {
     credential.script_path = existing.script_path.clone();
     credential.uuid = existing.uuid.clone();
+    credential.config_id = existing.config_id.clone();
     credential.favorite_order = existing.favorite_order;
     credential.message_server_port = existing.message_server_port.clone();
     credential.created_at = existing.created_at;
@@ -54,15 +55,38 @@ pub fn get_credential(store: &Mutex<StoreData>, id: String) -> CmdResult<Option<
 pub fn add_credential(
     store: &Mutex<StoreData>,
     master_password: &str,
+    credential: Credential,
+) -> CmdResult<Credential> {
+    add_credential_internal(store, master_password, credential, false)
+}
+
+pub fn add_landscape_credential(
+    store: &Mutex<StoreData>,
+    master_password: &str,
+    credential: Credential,
+) -> CmdResult<Credential> {
+    add_credential_internal(store, master_password, credential, true)
+}
+
+fn add_credential_internal(
+    store: &Mutex<StoreData>,
+    master_password: &str,
     mut credential: Credential,
+    landscape: bool,
 ) -> CmdResult<Credential> {
     let mut guard = store.lock().map_err(poisoned)?;
+    if landscape {
+        super::sap::validate_landscape_draft(&credential, &guard.credentials)?;
+    }
     let mut s = guard.clone(); // 工作副本：持久化成功后才提交，避免内存/磁盘分叉
 
     // 写入前校验主密码：改密后会话仍持旧密码时，新凭据会用旧密钥加密，
     // 重启后 GCM 认证失败、密码永久丢失（v4 Must #3）
     ensure_master_password(&s, master_password)?;
     credential.id = Uuid::new_v4().to_string();
+    if credential.config_id.is_some() {
+        credential.config_id = Some(credential.id.clone());
+    }
     credential.encrypted_password =
         storage::encrypt_credential_password(&s, master_password, &credential.password)?;
     credential.password = String::new();
@@ -284,7 +308,7 @@ pub fn get_groups(store: &Mutex<StoreData>) -> CmdResult<Vec<Group>> {
 pub fn add_group(store: &Mutex<StoreData>, mut group: Group) -> CmdResult<Group> {
     let mut guard = store.lock().map_err(poisoned)?;
     let mut s = guard.clone(); // 工作副本：持久化成功后才提交
-                               // 用户创建的分组永远不是系统分组或默认分组
+    // 用户创建的分组永远不是系统分组或默认分组
     group.id = Uuid::new_v4().to_string();
     group.is_system = false;
     group.is_default = false;
@@ -574,7 +598,7 @@ pub fn delete_group_with_options(
         other => {
             return Err(CommandError::InvalidInput(format!(
                 "无效的删除模式: {other}"
-            )))
+            )));
         }
     }
 
@@ -868,6 +892,7 @@ pub fn batch_login(
 
         let params = crate::sap_automation::SapLoginParams {
             connection_id: cred.connection_id.clone(),
+            explicit_route: cred.config_id.is_some(),
             client: cred.client.clone(),
             username: cred.username.clone(),
             password,
@@ -888,6 +913,7 @@ pub fn batch_login(
             post_login_action: cred.post_login_action.clone(),
             post_login_action_type: cred.post_login_action_type.clone(),
             custom_sap_path: custom_sap_path.clone(),
+            bound_sap_gui_path: cred.sap_gui_path.clone(),
         };
 
         match crate::sap_automation::login_to_sap(&params) {

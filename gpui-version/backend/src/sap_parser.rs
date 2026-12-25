@@ -15,8 +15,8 @@ pub enum SapParserError {
 #[cfg(target_os = "windows")]
 fn get_landscape_paths() -> Result<Vec<PathBuf>, SapParserError> {
     use std::collections::HashSet;
-    use winreg::enums::*;
     use winreg::RegKey;
+    use winreg::enums::*;
 
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
@@ -108,10 +108,14 @@ fn get_landscape_paths() -> Result<Vec<PathBuf>, SapParserError> {
 
     // HKLM: Options 子键
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    if let Ok(sap_key) = hklm.open_subkey("Software\\SAP\\SAPLogon\\Options") {
-        for key_name in &landscape_keys {
-            if let Ok(path) = sap_key.get_value::<String, _>(key_name) {
-                add(PathBuf::from(path));
+    for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
+        if let Ok(sap_key) =
+            hklm.open_subkey_with_flags("Software\\SAP\\SAPLogon\\Options", KEY_READ | view)
+        {
+            for key_name in &landscape_keys {
+                if let Ok(path) = sap_key.get_value::<String, _>(key_name) {
+                    add(PathBuf::from(path));
+                }
             }
         }
     }
@@ -127,12 +131,19 @@ fn get_landscape_paths() -> Result<Vec<PathBuf>, SapParserError> {
     }
 
     if let Ok(appdata) = std::env::var("APPDATA") {
-        let user_path = PathBuf::from(appdata)
+        let user_path = PathBuf::from(&appdata)
             .join("SAP")
             .join("Common")
             .join("SAPUILandscape.xml");
         if user_path.exists() {
             add(user_path);
+        }
+        let global = PathBuf::from(appdata)
+            .join("SAP")
+            .join("Common")
+            .join("SAPUILandscapeGlobal.xml");
+        if global.exists() {
+            add(global);
         }
     }
 
@@ -158,373 +169,359 @@ fn get_landscape_paths() -> Result<Vec<PathBuf>, SapParserError> {
 /// </Landscape>
 /// ```
 pub fn parse_landscape_file(path: &Path) -> Result<Vec<SapConnection>, SapParserError> {
-    // v4 Should #13：复用 bat_parser 的 BOM/UTF-16LE/UTF-8/GBK 嗅探；
-    // 中文 Windows 下 Landscape XML 常为 ANSI/GBK，硬性 UTF-8 会整文件解析失败
-    let content = crate::bat_parser::read_bat_file(path).map_err(SapParserError::XmlParse)?;
-    let root =
-        Element::parse(content.as_bytes()).map_err(|e| SapParserError::XmlParse(e.to_string()))?;
-
-    // 1) 收集所有 Service 元素，建立 uuid → SapConnection 映射
-    let mut service_map: std::collections::HashMap<String, SapConnection> =
-        std::collections::HashMap::new();
-
-    if let Some(services_elem) = find_child(&root, "Services") {
-        for child in &services_elem.children {
-            if let Some(svc) = child.as_element() {
-                if svc.name == "Service" {
-                    // #3 改造：仅处理 type="SAPGUI" 的服务
-                    let svc_type = svc.attributes.get("type").map(|s| s.as_str()).unwrap_or("");
-                    if svc_type != "SAPGUI" {
-                        continue;
-                    }
-                    if let Some(conn) = parse_service_element(svc) {
-                        let uuid = svc.attributes.get("uuid").cloned().unwrap_or_default();
-                        service_map.insert(uuid, conn);
-                    }
-                }
-            }
-        }
+    let (connections, errors) = scan_landscapes([path.to_path_buf()], None, |_, _| {});
+    if connections.is_empty() && !errors.is_empty() {
+        return Err(SapParserError::XmlParse(errors.join("；")));
     }
-
-    // 2) 收集 Routers，建立 uuid → router 字符串映射
-    let mut router_map: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
-    if let Some(routers_elem) = find_child(&root, "Routers") {
-        for child in &routers_elem.children {
-            if let Some(r) = child.as_element() {
-                if r.name == "Router" {
-                    let uuid = r.attributes.get("uuid").cloned().unwrap_or_default();
-                    let router = r.attributes.get("router").cloned().unwrap_or_default();
-                    if !uuid.is_empty() {
-                        router_map.insert(uuid, router);
-                    }
-                }
-            }
-        }
-    }
-
-    // 3) 收集 Messageservers，建立 uuid → (name, host, port) 映射
-    let mut ms_map: std::collections::HashMap<String, (String, String, Option<String>)> =
-        std::collections::HashMap::new();
-    if let Some(ms_elem) = find_child(&root, "Messageservers") {
-        for child in &ms_elem.children {
-            if let Some(ms) = child.as_element() {
-                if ms.name == "Messageserver" {
-                    let uuid = ms.attributes.get("uuid").cloned().unwrap_or_default();
-                    let name = ms.attributes.get("name").cloned().unwrap_or_default();
-                    let host = ms.attributes.get("host").cloned().unwrap_or_default();
-                    let port = ms.attributes.get("port").cloned().filter(|p| !p.is_empty());
-                    if !uuid.is_empty() {
-                        ms_map.insert(uuid, (name, host, port));
-                    }
-                }
-            }
-        }
-    }
-
-    // 4) 为每个 Service 填充 router 和 message_server
-    for conn in service_map.values_mut() {
-        // routerid 需要从原始 Service 元素获取，这里用 conn.service 存储的 routerid
-        if let Some(routerid) = &conn.service.clone() {
-            if let Some(router_str) = router_map.get(routerid) {
-                conn.saprouter = Some(router_str.clone());
-            }
-        }
-        // 清理 service 字段（不再用作 routerid 临时存储）
-        conn.service = None;
-
-        // 对于负载均衡模式，解析 message server
-        if conn.connection_type.as_deref() == Some("load_balancing") {
-            // message_server 字段暂时存储 msid，需要解析
-            if let Some(msid) = conn.message_server.clone() {
-                if let Some((name, host, port)) = ms_map.get(&msid) {
-                    conn.message_server = Some(host.clone());
-                    conn.message_server_port = port.clone();
-                    if conn.group.is_none() || conn.group.as_deref() == Some("") {
-                        conn.group = Some(name.clone());
-                    }
-                }
-            } else {
-                conn.message_server = None;
-            }
-        }
-    }
-
-    // 5) 解析 Workspaces，建立 serviceid → workspace_name 映射
-    let mut ws_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    if let Some(workspaces_elem) = find_child(&root, "Workspaces") {
-        for child in &workspaces_elem.children {
-            if let Some(ws) = child.as_element() {
-                if ws.name == "Workspace" {
-                    let ws_name = ws
-                        .attributes
-                        .get("name")
-                        .cloned()
-                        .unwrap_or_else(|| "默认".to_string());
-                    for item_child in &ws.children {
-                        if let Some(item) = item_child.as_element() {
-                            if item.name == "Item" {
-                                if let Some(sid) = item.attributes.get("serviceid") {
-                                    ws_map.insert(sid.clone(), ws_name.clone());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 6) 按 Workspace 顺序组装连接列表
-    let mut connections = Vec::new();
-    let mut added_uuids: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-    // 先添加有 workspace 归属的连接
-    if let Some(workspaces_elem) = find_child(&root, "Workspaces") {
-        for child in &workspaces_elem.children {
-            if let Some(ws) = child.as_element() {
-                if ws.name == "Workspace" {
-                    let ws_name = ws
-                        .attributes
-                        .get("name")
-                        .cloned()
-                        .unwrap_or_else(|| "默认".to_string());
-                    for item_child in &ws.children {
-                        if let Some(item) = item_child.as_element() {
-                            if item.name == "Item" {
-                                if let Some(sid) = item.attributes.get("serviceid") {
-                                    if let Some(conn) = service_map.get(sid) {
-                                        let mut conn = conn.clone();
-                                        conn.workspace_name = Some(ws_name.clone());
-                                        connections.push(conn);
-                                        added_uuids.insert(sid.clone());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 再添加未被任何 Workspace 引用的连接（兜底）。
-    // service_map 是 HashMap，迭代顺序不定——先按 uuid 排序保证输出可复现
-    let mut leftover: Vec<&String> = service_map
-        .keys()
-        .filter(|uuid| !added_uuids.contains(*uuid))
-        .collect();
-    leftover.sort();
-    for uuid in leftover {
-        let mut conn = service_map[uuid].clone();
-        conn.workspace_name = Some("未分组".to_string());
-        connections.push(conn);
-    }
-
     Ok(connections)
 }
 
-/// 在直接子元素中查找指定名称的元素
-fn find_child<'a>(parent: &'a Element, name: &str) -> Option<&'a Element> {
+fn parse_documents(
+    documents: &[(PathBuf, Element)],
+    errors: &mut Vec<String>,
+) -> Vec<SapConnection> {
+    use std::collections::{HashMap, HashSet};
+    let mut routers = HashMap::new();
+    let mut message_servers = HashMap::new();
+    let mut conflicting_routers = HashSet::new();
+    let mut conflicting_servers = HashSet::new();
+    let mut workspaces = HashMap::new();
+    for (_, root) in documents {
+        for router in section(root, "Routers", "Router") {
+            if let (Some(id), Some(router)) =
+                (attribute(router, "uuid"), attribute(router, "router"))
+            {
+                let id = id.to_ascii_lowercase();
+                if routers
+                    .insert(id.clone(), router)
+                    .is_some_and(|old| old != router)
+                {
+                    conflicting_routers.insert(id);
+                }
+            }
+        }
+        for server in section(root, "Messageservers", "Messageserver") {
+            if let (Some(id), Some(host)) = (attribute(server, "uuid"), attribute(server, "host")) {
+                let id = id.to_ascii_lowercase();
+                let value = (host, attribute(server, "port"));
+                if message_servers
+                    .insert(id.clone(), value)
+                    .is_some_and(|old| old != value)
+                {
+                    conflicting_servers.insert(id);
+                }
+            }
+        }
+        for workspace in section(root, "Workspaces", "Workspace") {
+            let name = attribute(workspace, "name").unwrap_or("默认");
+            for item in named_children(workspace, "Item") {
+                if let Some(id) = attribute(item, "serviceid") {
+                    workspaces.entry(id.to_ascii_lowercase()).or_insert(name);
+                }
+            }
+        }
+    }
+
+    let mut result = Vec::new();
+    let mut distinct = HashSet::new();
+    for (path, root) in documents {
+        for service in section(root, "Services", "Service") {
+            if attribute(service, "type") != Some("SAPGUI") {
+                continue;
+            }
+            let Some(name) = attribute(service, "name") else {
+                continue;
+            };
+            let uuid = attribute(service, "uuid");
+            let router_id = attribute(service, "routerid").map(str::to_ascii_lowercase);
+            let ms_id = attribute(service, "msid").map(str::to_ascii_lowercase);
+            let saprouter = router_id.as_ref().and_then(|id| routers.get(id).copied());
+            let message_server = ms_id
+                .as_ref()
+                .and_then(|id| message_servers.get(id).copied());
+            let unresolved_reference = router_id
+                .as_ref()
+                .is_some_and(|id| saprouter.is_none() || conflicting_routers.contains(id))
+                || ms_id
+                    .as_ref()
+                    .is_some_and(|id| message_server.is_none() || conflicting_servers.contains(id));
+            if unresolved_reference {
+                errors.push(format!(
+                    "{}：{} 的路由或消息服务器引用缺失或冲突",
+                    path.display(),
+                    name
+                ));
+            }
+            let load_balancing = ms_id.is_some() || attribute(service, "mode") == Some("0");
+            let raw_server = attribute(service, "server");
+            let (server, system_number, group) = if load_balancing {
+                (None, None, raw_server)
+            } else if let Some((host, port)) = raw_server.and_then(|s| s.rsplit_once(':')) {
+                (
+                    Some(host),
+                    Some(
+                        port.as_bytes()
+                            .strip_prefix(b"32")
+                            .filter(|rest| rest.len() == 2)
+                            .and_then(|rest| std::str::from_utf8(rest).ok())
+                            .unwrap_or(port),
+                    ),
+                    None,
+                )
+            } else {
+                (raw_server, None, None)
+            };
+            let connection = SapConnection {
+                name: name.to_owned(),
+                description: attribute(service, "description").map(str::to_owned),
+                server: server.map(str::to_owned),
+                system_number: system_number.map(str::to_owned),
+                system_id: attribute(service, "systemid").map(str::to_owned),
+                group: group.map(str::to_owned),
+                service: None,
+                connection_type: Some(
+                    if load_balancing {
+                        "load_balancing"
+                    } else {
+                        "direct"
+                    }
+                    .to_owned(),
+                ),
+                workspace_name: uuid
+                    .and_then(|id| workspaces.get(&id.to_ascii_lowercase()))
+                    .map(|name| (*name).to_owned()),
+                saprouter: saprouter.map(str::to_owned),
+                message_server: message_server.map(|(host, _)| host.to_owned()),
+                message_server_port: message_server.and_then(|(_, port)| port).map(str::to_owned),
+                logon_group: group.map(str::to_owned),
+                uuid: uuid.map(str::to_owned),
+                sncop: attribute(service, "sncop").map(str::to_owned),
+                snc_name: attribute(service, "sncname").map(str::to_owned),
+                client: attribute(service, "client").map(str::to_owned),
+                language: attribute(service, "language").map(str::to_owned),
+                source_file: path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned()),
+                unresolved_reference,
+            };
+            if distinct.insert(crate::commands::sap::landscape_row_key(&connection)) {
+                result.push(connection);
+            }
+        }
+    }
+    result
+}
+
+fn attribute<'a>(element: &'a Element, key: &str) -> Option<&'a str> {
+    element
+        .attributes
+        .get(key)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+}
+
+fn named_children<'a>(parent: &'a Element, name: &'a str) -> impl Iterator<Item = &'a Element> {
     parent
         .children
         .iter()
-        .find_map(|c| c.as_element().filter(|e| e.name == name))
+        .filter_map(|child| child.as_element())
+        .filter(move |child| child.name == name)
 }
 
-fn parse_service_element(elem: &Element) -> Option<SapConnection> {
-    let name = elem.attributes.get("name").cloned().unwrap_or_default();
-    if name.is_empty() {
+fn section<'a>(
+    root: &'a Element,
+    name: &'a str,
+    item: &'a str,
+) -> impl Iterator<Item = &'a Element> {
+    named_children(root, name).flat_map(move |section| named_children(section, item))
+}
+
+/// Accept filesystem references. File URLs may use percent-encoded paths and UNC authorities.
+fn include_url_to_path(url: &str) -> Option<PathBuf> {
+    if url.contains('\0') || url.is_empty() {
         return None;
     }
-
-    let system_id = elem.attributes.get("systemid").cloned();
-    let description = elem
-        .attributes
-        .get("description")
-        .cloned()
-        .filter(|s| !s.is_empty());
-    let uuid = elem
-        .attributes
-        .get("uuid")
-        .cloned()
-        .filter(|s| !s.is_empty());
-    // #1 改造：读取 sncop（SNC 保护质量），-1 表示未启用
-    let sncop = elem.attributes.get("sncop").cloned();
-    // 读取 sncname（SNC 名称，如 p:CN=DS4, OU=SAP-HEC, O=SAP SE, C=DE）
-    let snc_name = elem
-        .attributes
-        .get("sncname")
-        .cloned()
-        .filter(|s| !s.is_empty());
-
-    // server 格式: "host:32NN" → 拆分为 app_server 和 system_number
-    let server_raw = elem.attributes.get("server").cloned();
-    let mut server: Option<String> = None;
-    let mut system_number: Option<String> = None;
-    let mut message_server: Option<String> = None;
-    let mut connection_type: Option<String> = None;
-    let mut group: Option<String> = None;
-
-    let mode = elem
-        .attributes
-        .get("mode")
-        .map(|s| s.as_str())
-        .unwrap_or("1");
-
-    if let Some(srv) = &server_raw {
-        // 负载均衡模式（有 msid，server 存的是 group 名如 "EASP"）
-        if let Some(msid) = elem.attributes.get("msid") {
-            connection_type = Some("load_balancing".to_string());
-            group = Some(srv.clone()); // server 字段在负载均衡模式下存的是 logon group
-            message_server = Some(msid.clone()); // 暂存 msid，后续解析为 host
-        } else {
-            // 直连模式: server="host:32NN"
-            connection_type = Some("direct".to_string());
-            if let Some(colon_pos) = srv.rfind(':') {
-                let (host, port) = srv.split_at(colon_pos);
-                let port = &port[1..]; // 去掉冒号
-                server = Some(host.to_string());
-                // 端口 32NN → 实例编号 NN
-                if port.len() == 4 && port.starts_with("32") {
-                    system_number = Some(port[2..].to_string());
-                } else {
-                    system_number = Some(port.to_string());
-                }
-            } else {
-                server = Some(srv.clone());
-            }
-        }
-    } else if mode == "0" {
-        connection_type = Some("load_balancing".to_string());
-    }
-
-    // routerid 暂存到 service 字段，后续解析
-    let routerid = elem.attributes.get("routerid").cloned();
-
-    let conn = SapConnection {
-        name,
-        description,
-        server,
-        system_number,
-        system_id,
-        group: group.clone(),
-        service: routerid, // 临时存储，后续解析为 saprouter
-        connection_type,
-        workspace_name: None,
-        saprouter: None,
-        message_server,
-        message_server_port: None,
-        logon_group: group,
-        uuid,
-        sncop,
-        snc_name,
+    let Some(rest) = url.strip_prefix("file://") else {
+        return (!url.contains("://")).then(|| PathBuf::from(url));
     };
-
-    Some(conn)
-}
-
-/// `<Include url="...">` 转成本地路径。
-/// v5 Consider #23：`file://server/share/…` 是 UNC，必须补前导 `\\`；
-/// 此前统一 `strip_prefix + replace('/', "\\")` 得 `server\share\…`，
-/// `exists()` 为假，该 Include 永远不被登记。
-fn include_url_to_path(url: &str) -> PathBuf {
-    let clean = if let Some(rest) = url.strip_prefix("file:///") {
-        // 三斜杠 + 盘符：file:///C:/Users/.../SAPUILandscapeGlobal.xml
-        rest.replace('/', "\\")
-    } else if let Some(rest) = url.strip_prefix("file://") {
-        let converted = rest.replace('/', "\\");
-        // 第二字符为 ':' 说明是盘符形式（file://C:/...），否则是 UNC
-        if rest.as_bytes().get(1) == Some(&b':') {
-            converted
+    let mut decoded = Vec::with_capacity(rest.len());
+    let mut encoded = rest.bytes();
+    while let Some(byte) = encoded.next() {
+        if byte == b'%' {
+            let high = (encoded.next()? as char).to_digit(16)? as u8;
+            let low = (encoded.next()? as char).to_digit(16)? as u8;
+            decoded.push(high * 16 + low);
         } else {
-            format!("\\\\{converted}")
+            decoded.push(byte);
         }
+    }
+    let decoded = String::from_utf8(decoded).ok()?;
+    if decoded.contains('\0') {
+        return None;
+    }
+    let url_path = decoded
+        .strip_prefix("localhost/")
+        .map(|s| format!("/{s}"))
+        .unwrap_or(decoded);
+    if cfg!(windows) && url_path.as_bytes().get(2) == Some(&b':') && url_path.starts_with('/') {
+        Some(PathBuf::from(&url_path[1..]))
+    } else if url_path.starts_with('/') || url_path.as_bytes().get(1) == Some(&b':') {
+        Some(PathBuf::from(url_path))
     } else {
-        url.replace('/', "\\")
-    };
-    PathBuf::from(clean)
+        Some(PathBuf::from(format!("//{url_path}")))
+    }
 }
 
-/// 获取所有 SAP 连接并**同时返回部分失败说明**（自动处理 Includes 去重）。
-///
-/// v5 Should #8：旧版只要有一个文件解析成功就完全丢弃 `parse_errors`，
-/// 用户看到「导入成功」却少了一批连接；Includes 扫描也必须与主解析一样
-/// 复用 `read_bat_file`（BOM / UTF-16 / GBK）并累积失败，不能再硬性 UTF-8
-/// + 双层 `if let Ok` 静默吞。
 pub fn get_all_sap_connections_with_errors() -> (Vec<SapConnection>, Vec<String>) {
-    let paths = match get_landscape_paths() {
-        Ok(p) => p,
-        Err(e) => return (Vec::new(), vec![e.to_string()]),
+    let (connections, errors, _) = discover(false);
+    (connections, errors)
+}
+
+/// Enumerate installations and load local connections under the same scan deadline.
+pub fn discover_sap_logon() -> (Vec<SapConnection>, Vec<String>, usize) {
+    discover(true)
+}
+
+fn discover(include_installations: bool) -> (Vec<SapConnection>, Vec<String>, usize) {
+    // Retain at most one worker if Windows blocks on a share.
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SCANNING: AtomicBool = AtomicBool::new(false);
+    if SCANNING.swap(true, Ordering::AcqRel) {
+        return (
+            Vec::new(),
+            vec!["上次读取仍在等待系统响应，请稍后重试。".into()],
+            0,
+        );
+    }
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    let progress = std::sync::Arc::new(std::sync::Mutex::new((Vec::new(), Vec::new())));
+    let worker_progress = progress.clone();
+    let gui_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let worker_gui_count = gui_count.clone();
+    if let Err(error) = std::thread::Builder::new().spawn(move || {
+        let (connections, errors) = match get_landscape_paths() {
+            Ok(paths) => scan_landscapes(
+                paths.into_iter().filter(|p| {
+                    p.extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("xml"))
+                }),
+                None,
+                |documents, errors| {
+                    if let Ok(mut snapshot) = worker_progress.lock() {
+                        *snapshot = (documents.to_vec(), errors.to_vec());
+                    }
+                },
+            ),
+            Err(error) => (Vec::new(), vec![error.to_string()]),
+        };
+        let count = if include_installations {
+            crate::sap_automation::installed_gui_launchers().len()
+        } else {
+            0
+        };
+        worker_gui_count.store(count, Ordering::Release);
+        SCANNING.store(false, Ordering::Release);
+        let _ = send.send((connections, errors, count));
+    }) {
+        SCANNING.store(false, Ordering::Release);
+        return (Vec::new(), vec![error.to_string()], 0);
+    }
+    receive
+        .recv_timeout(std::time::Duration::from_secs(8))
+        .unwrap_or_else(|_| {
+            let (documents, mut errors) = progress
+                .lock()
+                .map(|mut state| std::mem::take(&mut *state))
+                .unwrap_or_default();
+            errors.push("读取 SAP Logon 配置超时，请检查共享路径后重新读取。".into());
+            (
+                parse_documents(&documents, &mut errors),
+                errors,
+                gui_count.load(Ordering::Acquire),
+            )
+        })
+}
+
+/// Parse an explicit offline fixture. Resolve references only within its directory.
+#[doc(hidden)]
+pub fn scan_preview_landscape(path: &Path) -> (Vec<SapConnection>, Vec<String>) {
+    if !path.is_file() {
+        return (Vec::new(), Vec::new());
+    }
+    let Some(root) = path.parent().and_then(|root| root.canonicalize().ok()) else {
+        return (Vec::new(), vec!["无法访问预览数据目录。".into()]);
     };
+    scan_landscapes([path.to_path_buf()], Some(&root), |_, _| {})
+}
 
-    let mut parse_errors: Vec<String> = Vec::new();
-
-    // #4 改造：先扫描所有文件，收集 <Includes> 引用的文件路径
-    let mut included_files: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-    for path in &paths {
-        if !path.exists() {
-            continue;
+fn scan_landscapes(
+    paths: impl IntoIterator<Item = PathBuf>,
+    preview_root: Option<&Path>,
+    mut progress: impl FnMut(&[(PathBuf, Element)], &[String]),
+) -> (Vec<SapConnection>, Vec<String>) {
+    use std::collections::{HashSet, VecDeque};
+    let mut queue: VecDeque<_> = paths.into_iter().map(|path| (path, 0)).collect();
+    let mut seen = HashSet::new();
+    let mut documents = Vec::new();
+    let mut errors = Vec::new();
+    while let Some((path, depth)) = queue.pop_front() {
+        if depth > 12 || seen.len() >= 128 {
+            errors.push("SAP Logon 引用层级或文件数超过读取上限。".into());
+            break;
         }
-        match crate::bat_parser::read_bat_file(path) {
-            Ok(content) => match Element::parse(content.as_bytes()) {
-                Ok(root) => {
-                    if let Some(includes_elem) = find_child(&root, "Includes") {
-                        for child in &includes_elem.children {
-                            if let Some(inc) = child.as_element() {
-                                if inc.name == "Include" {
-                                    if let Some(url) = inc.attributes.get("url") {
-                                        let inc_path = include_url_to_path(url);
-                                        if inc_path.exists() {
-                                            included_files.insert(inc_path);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(e) => parse_errors.push(format!(
-                    "{}: Includes 扫描 XML 解析失败: {e}",
-                    path.display()
-                )),
-            },
-            Err(e) => parse_errors.push(format!("{}: Includes 扫描读取失败: {e}", path.display())),
-        }
-    }
-
-    // 解析所有文件，但跳过已被 Includes 引用的文件（避免重复）
-    let mut all_connections = Vec::new();
-    let mut seen_uuids: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-    for path in &paths {
-        if !path.exists() {
-            continue;
-        }
-        // 跳过被其他文件 Includes 引用的文件（它的连接会随引用文件一起被解析）
-        if included_files.contains(path) {
-            continue;
-        }
-        match parse_landscape_file(path) {
-            Ok(conns) => {
-                for conn in conns {
-                    // 按 UUID 去重（同一连接可能出现在多个文件中）
-                    let key = conn.uuid.clone().unwrap_or_else(|| {
-                        format!("{}-{}", conn.name, conn.server.as_deref().unwrap_or(""))
-                    });
-                    if seen_uuids.insert(key) {
-                        all_connections.push(conn);
-                    }
-                }
+        let canonical = path.canonicalize();
+        if let (Some(root), Ok(path)) = (preview_root, &canonical) {
+            if !path.starts_with(root) {
+                errors.push("预览数据的引用超出隔离目录，已跳过。".into());
+                continue;
             }
-            Err(e) => parse_errors.push(format!("{}: {e}", path.display())),
         }
+        let key = canonical.unwrap_or_else(|_| path.clone());
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let read_path = if preview_root.is_some() { &key } else { &path };
+        match crate::bat_parser::read_bat_file(read_path)
+            .and_then(|content| Element::parse(content.as_bytes()).map_err(|e| e.to_string()))
+        {
+            Ok(root) if root.name == "Landscape" => {
+                for include in section(&root, "Includes", "Include") {
+                    let Some(reference) = attribute(include, "url").and_then(include_url_to_path)
+                    else {
+                        errors.push(format!("{}：存在不支持的 Include 地址", path.display()));
+                        continue;
+                    };
+                    if preview_root.is_some()
+                        && reference.components().any(|component| {
+                            matches!(
+                                component,
+                                std::path::Component::ParentDir
+                                    | std::path::Component::Prefix(_)
+                                    | std::path::Component::RootDir
+                            )
+                        })
+                    {
+                        errors.push("预览数据的引用超出隔离目录，已跳过。".into());
+                        continue;
+                    }
+                    let resolved = if reference.is_absolute() {
+                        reference
+                    } else {
+                        path.parent()
+                            .unwrap_or_else(|| Path::new("."))
+                            .join(reference)
+                    };
+                    queue.push_back((resolved, depth + 1));
+                }
+                documents.push((path, root));
+            }
+            Ok(_) => errors.push(format!("{}：缺少 Landscape 根节点", path.display())),
+            Err(error) => errors.push(format!("{}：{error}", path.display())),
+        }
+        progress(&documents, &errors);
     }
-
-    if !parse_errors.is_empty() {
-        log::warn!("部分 Landscape 文件解析失败: {}", parse_errors.join("; "));
-    }
-    (all_connections, parse_errors)
+    let connections = parse_documents(&documents, &mut errors);
+    (connections, errors)
 }
 
 /// 兼容入口：全部失败时返回带路径的 Err；部分失败的连接与错误请改用
@@ -535,4 +532,153 @@ pub fn get_all_sap_connections() -> Result<Vec<SapConnection>, SapParserError> {
         return Err(SapParserError::XmlParse(errors.join("; ")));
     }
     Ok(conns)
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+    use crate::commands::sap::{LandscapeStatus, landscape_preview, landscape_row_key};
+
+    struct Fixtures(PathBuf);
+    impl Fixtures {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("sap-landscape-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn write(&self, file: &str, contents: &str) -> PathBuf {
+            let path = self.0.join(file);
+            std::fs::write(&path, contents).unwrap();
+            path
+        }
+    }
+
+    impl Drop for Fixtures {
+        fn drop(&mut self) {
+            for file in std::fs::read_dir(&self.0).into_iter().flatten().flatten() {
+                let _ = std::fs::remove_file(file.path());
+            }
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+
+    #[test]
+    fn includes_resolve_workspace_and_router_with_cycles_and_partial_failures() {
+        let fixtures = Fixtures::new();
+        let main = fixtures.write("Landscape.xml", r#"<Landscape>
+            <Includes><Include url="Referenced.xml"/><Include url="Missing.xml"/><Include url="Corrupt.xml"/></Includes>
+            <Workspaces><Workspace name="联调"><Item serviceid="ONE"/></Workspace></Workspaces>
+            <Services><Service uuid="one" type="SAPGUI" name="联调系统" systemid="DEV" server="GROUP" msid="msg" routerid="router" client="030"/></Services>
+        </Landscape>"#);
+        let referenced = fixtures.write("Referenced.xml", r#"<Landscape>
+            <Includes><Include url="./Landscape.xml"/></Includes>
+            <Routers><Router uuid="router" router="/H/router.example.invalid"/></Routers>
+            <Messageservers><Messageserver uuid="msg" host="lb.example.invalid" port="3600"/></Messageservers>
+            <Services><Service uuid="two" type="SAPGUI" name="联调系统" systemid="DEV" server="app.example.invalid:3200"/></Services>
+        </Landscape>"#);
+        fixtures.write("Corrupt.xml", "<Landscape>");
+        let (connections, errors) = scan_landscapes([main.clone(), referenced], None, |_, _| {});
+        assert_eq!(connections.len(), 2);
+        assert_eq!(errors.len(), 2);
+        assert!(errors.iter().any(|error| error.contains("Missing.xml")));
+        assert!(errors.iter().any(|error| error.contains("Corrupt.xml")));
+        let first = &connections[0];
+        assert_eq!(first.workspace_name.as_deref(), Some("联调"));
+        assert_eq!(first.message_server.as_deref(), Some("lb.example.invalid"));
+        assert_eq!(first.message_server_port.as_deref(), Some("3600"));
+        assert_eq!(
+            first.saprouter.as_deref(),
+            Some("/H/router.example.invalid")
+        );
+        assert_eq!(first.client.as_deref(), Some("030"));
+        assert_eq!(connections[1].system_number.as_deref(), Some("00"));
+        assert_eq!(connections[0].system_id, connections[1].system_id);
+        let repeated = scan_landscapes([main], None, |_, _| {}).0;
+        assert_eq!(
+            repeated.iter().map(landscape_row_key).collect::<Vec<_>>(),
+            connections
+                .iter()
+                .map(landscape_row_key)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn duplicate_service_ids_keep_distinct_targets_and_flag_conflict() {
+        let fixtures = Fixtures::new();
+        let main = fixtures.write(
+            "Landscape.xml",
+            r#"<Landscape><Services>
+            <Service uuid="one" type="SAPGUI" name="A" server="one.example.invalid:3200"/>
+            <Service uuid="ONE" type="SAPGUI" name="A" server="one.example.invalid:3200"/>
+            <Service uuid="one" type="SAPGUI" name="A" server="two.example.invalid:3200"/>
+            <Service type="SAPGUI" name="A" server="three.example.invalid:3200"/>
+            <Service type="SAPGUI" name="A" server="four.example.invalid:3200"/>
+        </Services></Landscape>"#,
+        );
+        let connections = parse_landscape_file(&main).unwrap();
+        assert_eq!(connections.len(), 4);
+        let statuses = landscape_preview(&connections, &[]);
+        assert_eq!(
+            statuses
+                .values()
+                .filter(|status| **status == LandscapeStatus::SourceConflict)
+                .count(),
+            2
+        );
+        assert_eq!(
+            statuses
+                .values()
+                .filter(|status| **status == LandscapeStatus::New)
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn unresolved_router_is_not_importable() {
+        let fixtures = Fixtures::new();
+        let main = fixtures.write("Landscape.xml", r#"<Landscape><Services>
+            <Service uuid="one" type="SAPGUI" name="A" server="one.example.invalid:3200" routerid="missing"/>
+        </Services></Landscape>"#);
+        let (connections, errors) = scan_landscapes([main], None, |_, _| {});
+        assert_eq!(connections.len(), 1);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(
+            landscape_preview(&connections, &[])[&landscape_row_key(&connections[0])],
+            LandscapeStatus::Incomplete
+        );
+    }
+
+    #[test]
+    fn preview_reads_only_its_explicit_fixture() {
+        let fixtures = Fixtures::new();
+        let main = fixtures.write("Landscape.xml", r#"<Landscape><Includes>
+            <Include url="../not-in-preview.xml"/><Include url="file://example.invalid/share/blocked.xml"/>
+        </Includes></Landscape>"#);
+        let (connections, errors) = scan_preview_landscape(&main);
+        assert!(connections.is_empty());
+        assert_eq!(errors.len(), 2);
+        assert!(errors.iter().all(|error| error.contains("超出隔离目录")));
+        assert!(
+            scan_preview_landscape(&fixtures.0.join("NotFound.xml"))
+                .1
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn read_file_url_decorations() {
+        let url = if cfg!(windows) {
+            "file:///D:/demo/Share%20Name.xml"
+        } else {
+            "file:///demo/Share%20Name.xml"
+        };
+        let path = include_url_to_path(url).unwrap();
+        assert_eq!(path.file_name().unwrap(), "Share Name.xml");
+        assert!(path.is_absolute());
+        assert!(include_url_to_path("https://example.invalid/Landscape.xml").is_none());
+        assert!(include_url_to_path("file:///temp/%00.xml").is_none());
+    }
 }

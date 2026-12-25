@@ -160,6 +160,8 @@ pub fn import_credentials(
 
         // v4 Must #2：损坏备份（缺密码字段）不得静默入库后报「已导入 N 条」
         ensure_import_password(&cred)?;
+        // A transferred backup cannot choose which local executable receives credentials.
+        cred.sap_gui_path = None;
         // 外来密文由源库密钥加密，目标库主密码解不开，统一丢弃
         cred.encrypted_password = String::new();
         if !cred.password.is_empty() {
@@ -554,9 +556,10 @@ mod tests {
     /// Credential.password 不能用无条件 skip_serializing（ExportBundle 复用该类型）。
     #[test]
     fn export_bundle_keeps_plaintext_password() {
+        const TEST_VALUE: &str = "synthetic-backup-value";
         let cred = Credential {
             connection_id: "PRD-100-TEST".to_string(),
-            password: "REDACTED".to_string(),
+            password: TEST_VALUE.to_string(),
             ..Default::default()
         };
         let bundle = ExportBundle {
@@ -571,8 +574,9 @@ mod tests {
         };
         let json = serde_json::to_string(&bundle).unwrap();
         assert!(
-            json.contains("\"password\":\"Secret1\""),
-            "导出丢失明文密码: {json}"
+            serde_json::from_str::<serde_json::Value>(&json).unwrap()["credentials"][0]["password"]
+                == TEST_VALUE,
+            "导出未保留测试密码"
         );
         // 空密码仍跳过：store.json 不残留明文字段
         let empty = serde_json::to_string(&Credential::default()).unwrap();

@@ -38,8 +38,6 @@ pub const TS_XXL: f32 = 22.0;
 // 不在此重复定义）；胶囊形一律 rounded_full（批量栏/搜索框）。
 // 微元素 2/4px（指示点/微徽标）保留字面量，不值得进 token。
 
-/// 卡片圆角（凭据卡、浮动条等自有浮起面）
-pub const R_CARD: f32 = 12.0;
 /// chip / 环境筛选胶囊圆角
 pub const R_CHIP: f32 = 10.0;
 /// 内嵌小元素（kbd、行悬停底、小标签底）

@@ -11,7 +11,10 @@ pub mod i18n;
 pub mod main_page;
 mod panels;
 pub mod sap_import;
+mod sapconfig_page;
 pub mod script_library;
+#[cfg(windows)]
+mod shortcut_import;
 pub mod settings_page;
 pub mod tokens;
 pub mod unlock_page;
@@ -25,17 +28,20 @@ const FEATURE_SCRIPT_LIBRARY: bool = false;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    button::{Button, ButtonCustomVariant, ButtonVariants as _},
+    ActiveTheme as _, Icon, Sizable as _, WindowExt as _,
+    button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Input, InputState},
-    v_flex, ActiveTheme as _, Icon, Sizable as _, WindowExt as _,
+    input::InputState,
+    menu::{DropdownMenu as _, PopupMenuItem},
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use i18n::{t, tf};
 
 use crate::state::AppState;
-use sap_backend::commands::{auth, sap_logon};
+use sap_backend::commands::auth;
+use sap_backend::models::ViewMode;
 use secrecy::{ExposeSecret as _, SecretBox, SecretString};
 use zeroize::Zeroizing;
 
@@ -139,6 +145,68 @@ pub(crate) fn request_language_refresh(window: &mut Window, cx: &mut App) {
     }
 }
 
+#[cfg(windows)]
+fn import_windows_shortcut(window: &mut Window, cx: &mut App) {
+    let Some(paths) = rfd::FileDialog::new()
+        .set_title(t("选择 SAP 快捷方式"))
+        .add_filter("Windows shortcut", &["lnk"])
+        .pick_files()
+    else {
+        return;
+    };
+    if paths.is_empty() {
+        return;
+    }
+    if let Some(app) = AppState::global(cx)
+        .weak_app
+        .clone()
+        .and_then(|app| app.upgrade())
+    {
+        app.update(cx, |app, cx| {
+            let Some(main) = app.main_page.as_ref().map(|page| page.downgrade()) else {
+                return;
+            };
+            let weak_app = cx.entity().downgrade();
+            let page = cx.new(|cx| {
+                shortcut_import::ShortcutImportPage::new(paths, main, weak_app, window, cx)
+            });
+            app.open_panel(t("快捷方式导入预览"), "shortcut-import", page.into(), window, cx);
+        });
+    }
+}
+
+/// 阻断性错误保留当前页面和输入，直到用户确认。
+fn show_operation_error(
+    window: &mut Window,
+    cx: &mut App,
+    title: &'static str,
+    message: String,
+    next_step: &'static str,
+) {
+    window.open_dialog(cx, move |dialog, _, _| {
+        let message = message.clone();
+        dialog
+            .title(title)
+            .min_w(px(340.))
+            .content(move |content, _, _| {
+                content.child(
+                    v_flex()
+                        .gap_3()
+                        .child(div().child(message.clone()))
+                        .child(div().child(next_step))
+                        .child(
+                            h_flex().justify_end().child(
+                                Button::new("operation-error-ok")
+                                    .primary()
+                                    .label(t("确定"))
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            ),
+                        ),
+                )
+            })
+    });
+}
+
 /// 从任意子视图打开凭据表单右侧面板（新增/编辑通用）——薄封装：
 /// 经根视图 update 转调 open_credential_inplace（表单构建唯一实现，
 /// 消除两份逐行重复的表单创建逻辑）
@@ -166,7 +234,7 @@ pub struct SapApp {
     unlock_page: Entity<unlock_page::UnlockPage>,
     /// 主界面（解锁后创建）
     main_page: Option<Entity<main_page::MainPage>>,
-    /// 主界面搜索框句柄：标题栏渲染同一 `Entity<InputState>`（搜索框上移自绘标题栏；
+    /// 主界面搜索框句柄：全局快捷搜索使用同一 `Entity<InputState>`（搜索框上移自绘标题栏；
     /// 解锁成功创建 MainPage 后由 search_input_handle() 交出）
     search_input: Option<Entity<InputState>>,
     /// 当前激活的右侧面板（None = 显示 MainPage；Some = 显示面板）
@@ -175,10 +243,10 @@ pub struct SapApp {
     panel_title: Option<String>,
     /// 面板种类（活动栏按钮激活高亮用："add"/"groups"/"import"/"export"/"settings"/"cmd"/"about"）
     panel_kind: Option<&'static str>,
-    /// 窗口置顶状态（自绘标题栏置顶按钮用）
-    pinned: bool,
     /// 系统深浅色变化订阅（theme=system 时跟随系统切换，需保活防取消）
     _appearance_sub: Subscription,
+    workspace_visible: bool,
+    _main_observer: Option<Subscription>,
 }
 
 impl SapApp {
@@ -228,8 +296,9 @@ impl SapApp {
             active_panel: None,
             panel_title: None,
             panel_kind: None,
-            pinned: false,
             _appearance_sub,
+            workspace_visible: false,
+            _main_observer: None,
         }
     }
 
@@ -290,6 +359,7 @@ impl SapApp {
         let page = cx.new(|cx| main_page::MainPage::new(password, window, cx));
         AppState::global_mut(cx).main_page = Some(page.downgrade());
         self.search_input = Some(page.read(cx).search_input_handle());
+        self._main_observer = Some(cx.observe(&page, |_, _, cx| cx.notify()));
         self.main_page = Some(page);
         cx.notify();
     }
@@ -305,17 +375,52 @@ impl SapApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let is_edit = cred_id.is_some();
         let editing = cred_id.and_then(|id| {
             let s = AppState::global(cx).store.lock();
             s.credentials.iter().find(|c| c.id == id).cloned()
         });
+        self.open_credential_draft(editing, window, cx);
+    }
+
+    fn open_credential_draft(
+        &mut self,
+        draft: Option<sap_backend::models::Credential>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_connection_form(draft, false, window, cx);
+    }
+
+    fn open_landscape_draft(
+        &mut self,
+        draft: sap_backend::models::Credential,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_connection_form(Some(draft), true, window, cx);
+    }
+
+    fn open_connection_form(
+        &mut self,
+        draft: Option<sap_backend::models::Credential>,
+        landscape: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_edit = draft
+            .as_ref()
+            .is_some_and(|credential| !credential.id.is_empty());
         let Some(main_page) = self.main_page.clone() else {
             return;
         };
         let mp = self.master_password();
         let form = cx.new(|cx| {
-            credential_form::CredentialForm::new(editing, mp, main_page.downgrade(), window, cx)
+            let mut form =
+                credential_form::CredentialForm::new(draft, mp, main_page.downgrade(), window, cx);
+            if landscape {
+                form.mark_landscape_draft();
+            }
+            form
         });
         let title = if is_edit {
             t("编辑凭据")
@@ -330,6 +435,7 @@ impl SapApp {
         // SecretString Drop 时自动把缓冲区覆写为 0（显式置 None 触发）
         self.master_password = None;
         self.main_page = None;
+        self._main_observer = None;
         // v4 Must #4：锁定必须一次复位全部关联状态。否则 active_panel 仍强引用
         // 含 MasterSecret 的表单/导出面板，主密码副本在整个锁定期驻留；
         // 解锁后 main_page 重建，旧面板会被重新渲染出来。
@@ -376,19 +482,6 @@ impl SapApp {
     }
 
     /// 切换窗口置顶（Win32 SetWindowPos；状态存内存，应用重启后复位）
-    fn toggle_pin(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let next = !self.pinned;
-        if sap_backend::window_ctl::set_window_topmost(next) {
-            self.pinned = next;
-            cx.notify();
-        }
-    }
-
-    /// 标题栏右侧窗口控制按钮（最小化/最大化/关闭）：原生 caption 行为
-    ///
-    /// 仅声明 window_control_area，由系统处理点击（gpui-kit ControlIcon 同款做法）。
-    /// Div 层没有文本 tooltip 扩展（ManagedTooltipExt 为 crate 私有），故不加提示。
-    /// `danger`：关闭钮走 Win11 规范——悬停 #C42B1C 红底白图标（其余为浅灰）。
     fn title_control_btn(
         &self,
         cx: &Context<Self>,
@@ -433,176 +526,91 @@ impl SapApp {
     /// `locked`：锁定态精简模式——无搜索框/返回按钮，只保留拖拽区 + 三键。
     /// `show_back`：仅 classic 面板态为 true（island 面板态的返回按钮在
     /// 内容岛 header，见 render_panel_header）。
-    /// 主界面搜索框上移自绘标题栏（2026-09-29）：仅凭据列表态显示
-    ///（v1.5.7 回退：面板页常驻搜索+即打即搜实测误触跳走风险高、空顶岛
-    /// 显眼，全局搜索语义归还 Ctrl+K 命令面板——面板态 Ctrl+F 转投）。
-    /// 搜索框是可交互元素，必须渲染在 Drag 命中区之外，否则点击会被拖拽
-    /// 吞掉；宽度取标题栏 60%（上限 420px），窄窗不挤窗口控制键，宽窗不至
-    /// 于拉得过长。自身不铺 bg：island 顶部细行透明（canvas 透出），
-    /// classic 由 render_title_bar 外层 v_flex 的 bg 兜底
-    fn title_chrome_row(&self, cx: &Context<Self>, locked: bool, show_back: bool) -> Div {
-        let search = (!locked && self.active_panel.is_none())
-            .then(|| self.search_input.clone())
-            .flatten();
-
+    /// 搜索在连接工作区内，窗口栏保留拖动和系统按钮。
+    fn render_title_bar(&self, cx: &Context<Self>, panel_title: Option<String>) -> AnyElement {
+        let has_panel = panel_title.is_some();
+        let mode = AppState::global(cx).store.lock().settings.view_mode;
         h_flex()
             .flex_none()
-            .h(px(36.))
+            .h(px(52.))
+            .pl_4()
+            .gap_2()
             .items_center()
-            // 返回按钮纯图标（语义由 tooltip + Esc 兜底，箭头即通用返回符号）
-            .children(show_back.then(|| {
-                Button::new("panel-back")
-                    .secondary()
-                    .small()
-                    .icon(IconName::ArrowLeft)
-                    .tooltip(t("返回主界面 (Esc)"))
-                    .on_click(cx.listener(Self::close_panel))
-            }))
-            // 搜索框（与 MainPage 共享同一 Entity<InputState>，状态/搜索逻辑不变）
-            .children(search.map(|input| {
-                div()
-                    .flex_none()
-                    .w(relative(0.6))
-                    .max_w(px(420.))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    // pl_3(12px)：island 态行本身再缩进 ISLAND_GAP(6px)，
-                    // 搜索框左缘 = 6+12 = 18px，与岛内 px_3 内容 spine 共线
-                    .pl_3()
-                    .child({
-                        // 标题栏统一画布色后（v1.4.0），浅色 Input 默认底
-                        // =background 会融入灰条 → 浮起输入面用 popover 表面
-                        // token + input 边框 token（v1.5.3：去裸色值 white()，
-                        // 对齐 gpui-kit「语义 token 优先、禁裸色值」规范）；
-                        // 深色 Input 自有层次保持默认
-                        let input = Input::new(&input)
-                            .small()
-                            .prefix(Icon::new(IconName::Search).size_4())
-                            .cleanable(true);
-                        if cx.theme().is_dark() {
-                            input
-                        } else {
-                            input.bg(cx.theme().popover).border_color(cx.theme().input)
-                        }
-                    })
-            }))
-            // 拖拽区（应用名已移除：450px 小窗里装饰性文字纯占空间，活动栏顶部
-            // S logo 兼身份标识；锁定态占满整行）
+            .bg(cx.theme().title_bar)
+            .border_b_1()
+            .border_color(cx.theme().title_bar_border)
+            .when(has_panel, |row| {
+                row.child(
+                    Button::new("panel-back")
+                        .ghost()
+                        .small()
+                        .icon(IconName::ArrowLeft)
+                        .tooltip(t("返回主界面 (Esc)"))
+                        .on_click(cx.listener(Self::close_panel)),
+                )
+            })
+            .when(!has_panel, |row| {
+                row.child(img(crate::APP_ICON_ASSET).size_7().flex_none())
+            })
             .child(
                 div()
                     .id("titlebar-drag")
                     .flex_1()
-                    .min_w_6()
+                    .min_w_0()
                     .h_full()
-                    .window_control_area(gpui::WindowControlArea::Drag),
+                    .flex()
+                    .items_center()
+                    .window_control_area(gpui::WindowControlArea::Drag)
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(tokens::TS_LG))
+                            .child(panel_title.unwrap_or_else(|| t("SAP 登录管理器").into())),
+                    ),
             )
-            // 右侧：最小化 | 最大化 | 关闭（锁定/置顶/SAP Logon 已移入活动栏）
+            .when(!has_panel && self.main_page.is_some(), |row| {
+                let (next, label, icon) = match mode {
+                    ViewMode::Full => (ViewMode::Simple, t("精简模式"), IconName::List),
+                    ViewMode::Simple => (ViewMode::Full, t("完全模式"), IconName::LayoutGrid),
+                };
+                row.child(
+                    Button::new("switch-mode")
+                        .small()
+                        .ghost()
+                        .icon(icon)
+                        .label(label)
+                        .on_click(
+                            cx.listener(move |app, _, window, cx| app.set_mode(next, window, cx)),
+                        ),
+                )
+                .child(self.workspace_menu(mode, cx))
+            })
             .child(
                 h_flex()
                     .flex_none()
                     .h_full()
-                    .items_center()
                     .child(self.title_control_btn(
                         cx,
                         "tb-min",
                         IconName::Minus,
-                        gpui::WindowControlArea::Min,
+                        WindowControlArea::Min,
                         false,
                     ))
                     .child(self.title_control_btn(
                         cx,
                         "tb-max",
                         IconName::Square,
-                        gpui::WindowControlArea::Max,
+                        WindowControlArea::Max,
                         false,
                     ))
                     .child(self.title_control_btn(
                         cx,
                         "tb-close",
                         IconName::X,
-                        gpui::WindowControlArea::Close,
+                        WindowControlArea::Close,
                         true,
                     )),
-            )
-    }
-
-    /// classic 自绘标题栏：chrome 行 + 面板态 34px 居中标题行（两行改版 v1.2.0）
-    ///
-    /// island 模式不走此函数——顶岛直接用 title_chrome_row，返回/标题由
-    /// render_panel_header 渲染在内容岛内（v1.5.7 方案 1）
-    fn render_title_bar(
-        &self,
-        cx: &Context<Self>,
-        locked: bool,
-        panel_title: Option<String>,
-    ) -> AnyElement {
-        let row1 = self.title_chrome_row(cx, locked, panel_title.is_some());
-
-        // 第二行：面板标题行（整行宽度为基准居中，整行挂 Drag 热区）
-        let title_row = panel_title.map(|title| {
-            div()
-                .id("panel-title-row")
-                .flex()
-                .flex_none()
-                .h(px(34.))
-                .w_full()
-                .items_center()
-                .justify_center()
-                .window_control_area(gpui::WindowControlArea::Drag)
-                .border_b_1()
-                .border_color(cx.theme().title_bar_border)
-                .bg(cx.theme().title_bar)
-                .child(
-                    div()
-                        .max_w(px(320.))
-                        .truncate()
-                        .text_size(px(tokens::TS_MD))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(cx.theme().foreground)
-                        .child(title),
-                )
-        });
-
-        // 无面板：单行 + 底部 hairline；面板态：两行，hairline 挂标题行底
-        v_flex()
-            .flex_none()
-            .bg(cx.theme().title_bar)
-            .child(row1.when(title_row.is_none(), |r| {
-                r.border_b_1().border_color(cx.theme().title_bar_border)
-            }))
-            .children(title_row)
-            .into_any_element()
-    }
-
-    /// island 面板态内容岛 header：返回按钮 + 左对齐标题（替代 classic 居中标题行）。
-    /// 仅面板态渲染在内容岛顶部；Esc 返回主界面行为不变
-    fn render_panel_header(&self, cx: &Context<Self>, title: String) -> AnyElement {
-        h_flex()
-            .flex_none()
-            .h(px(34.))
-            .items_center()
-            .gap(px(4.))
-            .px(px(10.))
-            .border_b_1()
-            .border_color(cx.theme().title_bar_border)
-            .child(
-                Button::new("panel-back")
-                    .secondary()
-                    .small()
-                    .icon(IconName::ArrowLeft)
-                    .tooltip(t("返回主界面 (Esc)"))
-                    .on_click(cx.listener(Self::close_panel)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(tokens::TS_MD))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(cx.theme().foreground)
-                    .child(title),
             )
             .into_any_element()
     }
@@ -621,7 +629,7 @@ impl SapApp {
         let main_page = main_page.downgrade();
         let weak_app = cx.entity().downgrade();
         let page = cx.new(|cx| sap_import::SapImportPage::new(main_page, weak_app, window, cx));
-        self.open_panel(t("导入"), "import", page.into(), window, cx);
+        self.open_panel(t("从本机 SAP GUI 获取"), "import", page.into(), window, cx);
     }
 
     /// 导出凭据面板
@@ -707,7 +715,35 @@ impl SapApp {
         title: &str,
         kind: &'static str,
         view: AnyView,
-        _: &mut Window,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.import_is_committing(cx) {
+            return;
+        }
+        if let Some(form) = self.active_form() {
+            if form.read(cx).is_saving() {
+                return;
+            }
+            if form.read(cx).is_dirty() {
+                let app = cx.entity().downgrade();
+                let title = title.to_owned();
+                credential_form::CredentialForm::confirm_discard(window, cx, move |_, cx| {
+                    if let Some(app) = app.upgrade() {
+                        app.update(cx, |app, cx| app.set_panel(&title, kind, view.clone(), cx));
+                    }
+                });
+                return;
+            }
+        }
+        self.set_panel(title, kind, view, cx);
+    }
+
+    fn set_panel(
+        &mut self,
+        title: &str,
+        kind: &'static str,
+        view: AnyView,
         cx: &mut Context<Self>,
     ) {
         self.active_panel = Some(view);
@@ -717,11 +753,25 @@ impl SapApp {
     }
 
     /// 关闭面板，回到主界面
-    fn close_panel(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.close_panel_impl(cx);
+    fn close_panel(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_close_panel(window, cx);
     }
 
-    /// 关闭面板的共享实现（返回按钮 / Esc 共用）
+    fn request_close_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.import_is_committing(cx) {
+            return;
+        }
+        let form = self.active_form();
+        if let Some(form) = form {
+            window.defer(cx, move |window, cx| {
+                form.update(cx, |form, cx| form.request_close(window, cx));
+            });
+        } else {
+            self.close_panel_impl(cx);
+        }
+    }
+
+    /// 已确认关闭，回到连接列表。
     fn close_panel_impl(&mut self, cx: &mut Context<Self>) {
         self.active_panel = None;
         self.panel_title = None;
@@ -753,7 +803,9 @@ impl SapApp {
         let (Some(page), Some(search)) = (self.main_page.clone(), self.search_input.clone()) else {
             return;
         };
-        if self.active_panel.is_some() {
+        if self.active_panel.is_some()
+            || AppState::global(cx).store.lock().settings.view_mode != ViewMode::Full
+        {
             return;
         }
         let mods = &event.keystroke.modifiers;
@@ -797,396 +849,231 @@ impl SapApp {
         page.update(cx, |p, cx| p.apply_search(&typed, cx));
     }
 
-    /// 渲染左侧活动栏（48px 宽，全高，垂直排列图标按钮）
-    ///
-    /// 布局（分隔线分三区）：S logo → ＋新增 · 📁分组管理 ─ ⬇导入 · ⬆导出
-    ///       ─ ⚙设置 · ℹ关于 → (弹性)
-    /// 打开的面板对应按钮高亮（左竖条 + 白图标）；导出下方为深浅模式快捷切换
-    ///
-    /// 配色（2026-09-15 方案 C"暗壳亮芯"）：活动栏固定深蓝灰 #1E293B，
-    /// 与浅/深主题的内容区都形成层次锚点；浅色主题下尤其修正"整窗发淡"。
-    fn render_activity_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        // 双主题自适应配色（浅色浅壳 / 深色深壳），色值集中在 tokens.rs。
-        // v1.5.7 方案 Y：rail 在 island 模式下回归贴边直角通高（与 classic
-        // 同形态）——「岛」只保留给内容区，层级 = rail(贴边) < canvas < 内容岛
-        let abc = tokens::activity_bar_colors(cx);
-        v_flex()
-            .flex_none()
-            .w_12()
-            .h_full()
-            .items_center()
-            .gap(px(2.))
-            .py_1()
-            .bg(abc.bar_bg)
-            // 右侧分割线已删除（v1.2.0）：白壳/深壳与内容区靠明度差分界，去线更通透
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            })
-            // S logo：兼窗口拖拽标识 + 点击回主界面（相当于"返回"）
-            .child(
-                div()
-                    .id("activity-logo")
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .size(px(36.))
-                    .mb_1()
-                    .rounded(px(tokens::R_ICON_BOX))
-                    .bg(cx.theme().primary)
-                    .text_size(px(tokens::TS_XL))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(cx.theme().primary_foreground)
-                    .cursor_pointer()
-                    .hover(|s| s.opacity(0.85))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.close_panel_impl(cx);
-                        // 回到默认分组（历史行为）：收藏/最近登录等临时视图一键还原
-                        if let Some(mp) = this.main_page.clone() {
-                            mp.update(cx, |p, cx| p.reset_to_default_group(cx));
-                        }
+    fn import_is_committing(&self, cx: &App) -> bool {
+        let landscape = self.active_panel
+            .clone()
+            .and_then(|panel| panel.downcast::<sap_import::SapImportPage>().ok())
+            .is_some_and(|page| page.read(cx).is_committing());
+        #[cfg(windows)]
+        let shortcut = self.active_panel
+            .clone()
+            .and_then(|panel| panel.downcast::<shortcut_import::ShortcutImportPage>().ok())
+            .is_some_and(|page| page.read(cx).is_committing());
+        #[cfg(not(windows))]
+        let shortcut = false;
+        let config = self.active_panel
+            .clone()
+            .and_then(|panel| panel.downcast::<sapconfig_page::SapConfigImportPage>().ok())
+            .is_some_and(|page| page.read(cx).is_committing());
+        landscape || shortcut || config
+    }
+
+    fn active_form(&self) -> Option<Entity<credential_form::CredentialForm>> {
+        self.active_panel.clone()?.downcast().ok()
+    }
+
+    fn open_legacy_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(main) = self.main_page.as_ref() else {
+            return;
+        };
+        let main = main.downgrade();
+        let app = cx.entity().downgrade();
+        let page = cx.new(|cx| sap_import::SapImportPage::new_legacy(main, app, window, cx));
+        self.open_panel(
+            t("个人备份与旧格式"),
+            "legacy-import",
+            page.into(),
+            window,
+            cx,
+        );
+    }
+
+    fn set_mode(&mut self, mode: ViewMode, window: &mut Window, cx: &mut Context<Self>) {
+        let store = AppState::global(cx).store.clone();
+        let mut settings = store.lock().settings.clone();
+        if settings.view_mode == mode {
+            return;
+        }
+        settings.view_mode = mode;
+        if let Err(error) = sap_backend::commands::settings::save_settings(&store, settings) {
+            show_operation_error(
+                window,
+                cx,
+                t("切换模式失败"),
+                error.to_string(),
+                t("请检查数据目录后重试。"),
+            );
+            return;
+        }
+        if let Some(main) = self.main_page.as_ref() {
+            main.focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn workspace_menu(&self, mode: ViewMode, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let app = cx.entity().downgrade();
+        Button::new("workspace-more")
+            .small()
+            .ghost()
+            .label("⋯")
+            .tooltip(t("更多操作"))
+            .dropdown_menu(move |menu, window, _| {
+                let height = (window.viewport_size().height - px(65.)).max(px(75.));
+                let menu = menu
+                    .max_h(height)
+                    .scrollable(true)
+                    .item(app_item(&app, t("手动添加"), |app, window, cx| {
+                        app.open_credential_inplace(None, window, cx)
                     }))
-                    .child("S"),
-            )
-            // ＋ 新增凭据（高频，置顶）
-            .child(self.activity_btn(
-                "act-add",
-                IconName::Plus,
-                t("新增凭据 (Ctrl+N)"),
-                "add",
-                cx.listener(|this, _, window, cx| {
-                    // 直接调用固有方法：处于自身可变借用中，不能 weak_app.upgrade + app.update
-                    //（嵌套可变借用会 panic → 应用闪退）
-                    this.open_credential_inplace(None, window, cx);
-                }),
-                cx,
-            ))
-            // 🏷 分组管理（tags 比 folder 更贴合"分组"语义）
-            .child(self.activity_btn(
-                "act-group-manager",
-                IconName::Tags,
-                t("分组管理"),
-                "groups",
-                |_, window, cx| request_open_group_manager(window, cx),
-                cx,
-            ))
-            // ⌘ 命令面板（Ctrl+K 高频，紧跟编辑组）
-            .child(self.activity_btn(
-                "act-cmd",
-                IconName::Command,
-                t("命令面板 (Ctrl+K)"),
-                "cmd",
-                cx.listener(|this, _, window, cx| {
-                    this.open_command_palette(&OpenCommandPalette, window, cx);
-                }),
-                cx,
-            ))
-            // ⭐ 收藏 / ⏱ 最近使用（用户要求提前到编辑组末尾）：点击直接把
-            // 分组下拉切到对应虚拟分组（跨自建分组全局视角），再点一次回「全部」
-            .child(self.activity_quick_btn(
-                "act-fav",
-                IconName::Star,
-                // 语义精确化：这是快速切换到收藏视图的按钮，非「收藏」动作
-                t("收藏视图"),
-                "favorites",
-                cx,
-            ))
-            .child(self.activity_quick_btn(
-                "act-recent",
-                IconName::Clock,
-                t("最近使用"),
-                "recent",
-                cx,
-            ))
-            // ─ 分区：编辑/命令 ↑ ─ 数据（导入/导出）↓
-            .child(Self::activity_divider(cx))
-            // ⬇ 从 SAP 配置导入
-            .child(self.activity_btn(
-                "act-import",
-                IconName::Import,
-                t("从 SAP 配置导入"),
-                "import",
-                cx.listener(|this, _, window, cx| {
-                    this.open_sap_import(&ImportFromSap, window, cx);
-                }),
-                cx,
-            ))
-            // ⬆ 导出凭据（Upload 向上：数据出去，与导入方向可辨）
-            .child(self.activity_btn(
-                "act-export",
-                IconName::Upload,
-                t("导出凭据"),
-                "export",
-                cx.listener(|this, _, window, cx| {
-                    this.open_export(&ExportCredentials, window, cx);
-                }),
-                cx,
-            ))
-            // 📜 脚本库（P4：按系统管理 SAP GUI 脚本，导入 .vbs / 运行 / 绑定凭据）
-            // 入口由 FEATURE_SCRIPT_LIBRARY 控制；当前临时隐藏（代码保留，可恢复）
-            .when(FEATURE_SCRIPT_LIBRARY, |el| {
-                el.child(self.activity_btn(
-                    "act-script-lib",
-                    IconName::Code,
-                    t("脚本库"),
-                    script_library::SCRIPT_PANEL_KIND,
-                    cx.listener(|this, _, window, cx| {
-                        this.open_script_library(&OpenScriptLibrary, window, cx);
-                    }),
-                    cx,
-                ))
-            })
-            // ☀/☾ 深浅模式快捷切换（用户要求：导出下方 + 分隔符）。kind="theme"
-            // 永不命中 panel_kind，不会误激活面板高亮；点击翻转主题并持久化
-            .child(Self::activity_divider(cx))
-            .child(self.activity_btn(
-                "act-theme",
-                if cx.theme().is_dark() {
-                    IconName::Sun
-                } else {
-                    IconName::Moon
-                },
-                t("切换深浅模式"),
-                "theme",
-                cx.listener(|_, _, window, cx| {
-                    let next = if cx.theme().is_dark() {
-                        "light"
+                    .item(app_item(
+                        &app,
+                        t("从本机 SAP GUI 获取"),
+                        |app, window, cx| app.open_sap_import(&ImportFromSap, window, cx),
+                    ))
+                    .item(
+                        PopupMenuItem::new(t("导入连接配置"))
+                            .on_click(|_, window, cx| sapconfig_page::pick_and_open(window, cx)),
+                    );
+                #[cfg(windows)]
+                let menu = menu.item(
+                    PopupMenuItem::new(t("导入快捷方式"))
+                        .on_click(|_, window, cx| import_windows_shortcut(window, cx)),
+                );
+                let menu = menu
+                    .separator()
+                    .item(app_item(
+                        &app,
+                        if mode == ViewMode::Simple {
+                            t("切换完全模式")
+                        } else {
+                            t("切换精简模式")
+                        },
+                        move |app, window, cx| {
+                            app.set_mode(
+                                if mode == ViewMode::Simple {
+                                    ViewMode::Full
+                                } else {
+                                    ViewMode::Simple
+                                },
+                                window,
+                                cx,
+                            )
+                        },
+                    ))
+                    .item(app_item(&app, t("设置"), |app, window, cx| {
+                        app.open_settings(&OpenSettings, window, cx)
+                    }));
+                let menu = if mode == ViewMode::Full {
+                    let menu = menu
+                        .separator()
+                        .item(app_item(&app, t("管理分组"), |app, window, cx| {
+                            app.open_group_manager(&OpenGroupManager, window, cx)
+                        }))
+                        .item(app_item(&app, t("命令面板"), |app, window, cx| {
+                            app.open_command_palette(&OpenCommandPalette, window, cx)
+                        }))
+                        .item(app_item(
+                            &app,
+                            t("个人备份与旧格式"),
+                            SapApp::open_legacy_import,
+                        ))
+                        .item(app_item(&app, t("导出凭据"), |app, window, cx| {
+                            app.open_export(&ExportCredentials, window, cx)
+                        }));
+                    if FEATURE_SCRIPT_LIBRARY {
+                        menu.item(app_item(&app, t("脚本库"), |app, window, cx| {
+                            app.open_script_library(&OpenScriptLibrary, window, cx)
+                        }))
                     } else {
-                        "dark"
-                    };
-                    apply_theme_and_save(next, window, cx);
-                }),
-                cx,
-            ))
-            // ─ 分区：主题切换 ↓ 窗口操作（原自绘标题栏三键，2026-09-29 移入：
-            //   低频操作离最小化/关闭远，消除误触；与功能入口统一到活动栏单栏）
-            .child(Self::activity_divider(cx))
-            // 打开 SAP Logon（运行中 → 还原并置前台；未运行 → 启动）
-            .child(self.activity_btn(
-                "act-saplogon",
-                IconName::AppWindow,
-                t("打开 SAP Logon"),
-                "saplogon",
-                cx.listener(|_, _, window, cx| {
-                    let path = {
-                        let s = AppState::global(cx).store.lock();
-                        s.settings.sap_logon_path.clone()
-                    };
-                    match sap_logon::open_or_focus(path.as_deref()) {
-                        Ok("opened") => window.push_notification(t("SAP Logon 已启动"), cx),
-                        Ok("focused") => window.push_notification(t("SAP Logon 已置于前台"), cx),
-                        Ok("running") => window.push_notification(t("SAP Logon 正在运行"), cx),
-                        Ok(_) => {}
-                        Err(e) => window.push_notification(
-                            tf("打开 SAP Logon 失败：{e}", &[&e.to_string()]),
-                            cx,
-                        ),
+                        menu
                     }
-                }),
-                cx,
-            ))
-            // 锁定（锁定分支不渲染活动栏，按钮自然消失；Ctrl+L 快捷键不受影响）
-            .child(self.activity_btn(
-                "act-lock",
-                IconName::Lock,
-                t("锁定 (Ctrl+L)"),
-                "lock",
-                cx.listener(|this, _, window, cx| this.lock(window, cx)),
-                cx,
-            ))
-            // 置顶（开关型：置顶中走激活视觉，非面板高亮）
-            .child(self.activity_pin_btn(cx))
-            // 弹性间距（把设置+关于推到底部；锁定已移至活动栏）
-            .child(div().flex_1())
-            // ⚙ 设置（移到关于上方）
-            .child(self.activity_btn(
-                "act-settings",
-                IconName::Settings2,
-                t("设置"),
-                "settings",
-                cx.listener(|this, _, window, cx| {
-                    this.open_settings(&OpenSettings, window, cx);
-                }),
-                cx,
-            ))
-            // ℹ 关于
-            .child(self.activity_btn(
-                "act-about",
-                IconName::Info,
-                t("关于"),
-                "about",
-                cx.listener(|this, _, window, cx| {
-                    this.show_about(&ShowAbout, window, cx);
-                }),
-                cx,
-            ))
+                } else {
+                    menu
+                };
+                menu.separator()
+                    .item(app_item(&app, t("关于"), |app, window, cx| {
+                        app.show_about(&ShowAbout, window, cx)
+                    }))
+                    .item(app_item(&app, t("锁定 (Ctrl+L)"), |app, window, cx| {
+                        app.lock(window, cx)
+                    }))
+                    .item(
+                        PopupMenuItem::new(t("退出"))
+                            .on_click(|_, window, cx| crate::exit_window(window, cx)),
+                    )
+            })
     }
+}
 
-    /// 活动栏图标按钮（方案 C「实心容器」，2026-10-22）：
-    /// - 激活态 = primary 实底圆角方盒（R8）+ 白图标（原 2px 竖条 + 12% 胶囊退场）
-    /// - 常态 = 裸露线图标（idle 文字色），hover/按压走叠加微反馈
-    /// - 配色双主题自适应，色值见 tokens::activity_bar_colors
-    fn activity_btn(
-        &self,
-        id: &'static str,
-        icon: IconName,
-        tooltip: impl Into<SharedString>,
-        kind: &'static str,
-        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let active = self.panel_kind == Some(kind);
-        let abc = tokens::activity_bar_colors(cx);
-        h_flex()
-            .flex_none()
-            .relative()
-            .size_8()
-            .items_center()
-            .justify_center()
-            .child(
-                Button::new(id)
-                    .icon(icon)
-                    .small()
-                    // 方案 C：激活态实底方盒（R_ICON_BOX）；常态裸露线图标
-                    .rounded(px(tokens::R_ICON_BOX))
-                    .tooltip(tooltip)
-                    .when(active, |t| {
-                        t.bg(cx.theme().primary)
-                            .text_color(cx.theme().primary_foreground)
-                            // C-2：激活方盒的 hover/按压走蓝色系反馈（非黑叠加）
-                            .custom(
-                                ButtonCustomVariant::new(cx)
-                                    .hover(cx.theme().primary_hover)
-                                    .active(cx.theme().primary_active),
-                            )
-                    })
-                    .when(!active, |t| {
-                        t.text_color(abc.idle_fg).custom(
-                            ButtonCustomVariant::new(cx)
-                                .hover(abc.hover_pill)
-                                .active(abc.press_pill),
-                        )
-                    })
-                    .on_click(on_click),
-            )
+pub(super) fn request_discovery(window: &mut Window, cx: &mut App) {
+    if let Some(app) = AppState::global(cx)
+        .weak_app
+        .as_ref()
+        .and_then(WeakEntity::upgrade)
+    {
+        app.update(cx, |app, cx| {
+            app.open_sap_import(&ImportFromSap, window, cx)
+        });
     }
+}
 
-    /// 活动栏虚拟分组开关按钮（收藏 / 最近使用）
-    ///
-    /// 开关型：激活态读主页面 selected_group（而非 panel_kind）；点击把
-    /// 分组下拉切到对应虚拟分组（同组再点回「全部」）；开着面板先关闭
-    fn activity_quick_btn(
-        &self,
-        id: &'static str,
-        icon: IconName,
-        tooltip: &'static str,
-        gid: &'static str,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let abc = tokens::activity_bar_colors(cx);
-        let active = self.active_panel.is_none()
-            && self
-                .main_page
-                .as_ref()
-                .is_some_and(|mp| mp.read(cx).selected_group.as_deref() == Some(gid));
-        h_flex()
-            .flex_none()
-            .relative()
-            .size_8()
-            .items_center()
-            .justify_center()
-            .child(
-                Button::new(id)
-                    .icon(icon)
-                    .small()
-                    // 方案 C：激活态实底方盒（R_ICON_BOX）+ 白图标
-                    .rounded(px(tokens::R_ICON_BOX))
-                    .tooltip(tooltip)
-                    .when(active, |t| {
-                        t.bg(cx.theme().primary)
-                            .text_color(cx.theme().primary_foreground)
-                            // C-2：激活方盒的 hover/按压走蓝色系反馈
-                            .custom(
-                                ButtonCustomVariant::new(cx)
-                                    .hover(cx.theme().primary_hover)
-                                    .active(cx.theme().primary_active),
-                            )
-                    })
-                    .when(!active, |t| {
-                        t.text_color(abc.idle_fg).custom(
-                            ButtonCustomVariant::new(cx)
-                                .hover(abc.hover_pill)
-                                .active(abc.press_pill),
-                        )
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        // 打开的面板先关闭，让分组切换结果可见
-                        if this.active_panel.is_some() {
-                            this.active_panel = None;
-                            this.panel_title = None;
-                            this.panel_kind = None;
-                        }
-                        if let Some(mp) = this.main_page.clone() {
-                            mp.update(cx, |p, cx| p.toggle_virtual_group(gid, cx));
-                        }
-                        cx.notify();
-                    })),
-            )
+pub(super) fn request_full_mode(window: &mut Window, cx: &mut App) {
+    if let Some(app) = AppState::global(cx)
+        .weak_app
+        .as_ref()
+        .and_then(WeakEntity::upgrade)
+    {
+        app.update(cx, |app, cx| app.set_mode(ViewMode::Full, window, cx));
     }
+}
 
-    /// 活动栏置顶按钮（开关型）：置顶中 primary 图标 + 激活胶囊 + 左侧竖条
-    ///（复用激活视觉语言但语义是状态开关，与 panel_kind 面板高亮互不影响）
-    fn activity_pin_btn(&self, cx: &Context<Self>) -> impl IntoElement {
-        let abc = tokens::activity_bar_colors(cx);
-        let pinned = self.pinned;
-        h_flex()
-            .flex_none()
-            .relative()
-            .size_8()
-            .items_center()
-            .justify_center()
-            .child(
-                Button::new("act-pin")
-                    .icon(IconName::Pin)
-                    .small()
-                    // 方案 C：置顶中 = 实底方盒（R_ICON_BOX）+ 白图标
-                    .rounded(px(tokens::R_ICON_BOX))
-                    .tooltip(if pinned {
-                        t("取消置顶")
-                    } else {
-                        t("窗口置顶")
-                    })
-                    .when(pinned, |t| {
-                        t.bg(cx.theme().primary)
-                            .text_color(cx.theme().primary_foreground)
-                            // C-2：激活方盒的 hover/按压走蓝色系反馈
-                            .custom(
-                                ButtonCustomVariant::new(cx)
-                                    .hover(cx.theme().primary_hover)
-                                    .active(cx.theme().primary_active),
-                            )
-                    })
-                    .when(!pinned, |t| {
-                        t.text_color(abc.idle_fg).custom(
-                            ButtonCustomVariant::new(cx)
-                                .hover(abc.hover_pill)
-                                .active(abc.press_pill),
-                        )
-                    })
-                    .on_click(cx.listener(SapApp::toggle_pin)),
-            )
-    }
+fn app_item(
+    app: &WeakEntity<SapApp>,
+    title: &'static str,
+    action: impl Fn(&mut SapApp, &mut Window, &mut Context<SapApp>) + 'static,
+) -> PopupMenuItem {
+    let app = app.clone();
+    PopupMenuItem::new(title).on_click(move |_, window, cx| {
+        if let Some(app) = app.upgrade() {
+            app.update(cx, |app, cx| action(app, window, cx));
+        }
+    })
+}
 
-    /// 活动栏分区分隔线（24×1 水平线，深壳白 14% / 浅壳黑 14%）
-    fn activity_divider(cx: &Context<Self>) -> impl IntoElement {
-        div()
-            .mx(px(6.))
-            .my_1()
-            .w_6()
-            .h(px(1.))
-            .rounded_full()
-            .bg(tokens::activity_bar_colors(cx).divider)
+pub(crate) fn can_close_window(window: &mut Window, cx: &mut App) -> bool {
+    can_finish_window(window, cx, false)
+}
+
+pub(crate) fn can_finish_window(window: &mut Window, cx: &mut App, exiting: bool) -> bool {
+    let Some(app) = AppState::global(cx)
+        .weak_app
+        .as_ref()
+        .and_then(WeakEntity::upgrade)
+    else {
+        return true;
+    };
+    if app.read(cx).import_is_committing(cx) {
+        return false;
     }
+    let Some(form) = app.read(cx).active_form() else {
+        return true;
+    };
+    if form.read(cx).is_saving() {
+        return false;
+    }
+    if !form.read(cx).is_dirty() {
+        return true;
+    }
+    credential_form::CredentialForm::confirm_discard(window, cx, move |window, cx| {
+        app.update(cx, |app, cx| app.close_panel_impl(cx));
+        if exiting {
+            crate::finish_window_exit(window, cx);
+        } else {
+            crate::finish_window_close(window, cx);
+        }
+    });
+    false
 }
 
 impl Focusable for SapApp {
@@ -1196,33 +1083,40 @@ impl Focusable for SapApp {
 }
 
 impl Render for SapApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // 弹窗 / 通知 / tooltip / 触摸选择浮层自 gpui-kit v0.7.0 起由 component 侧的
         // WindowState 插件在 Root 内统一渲染（component::init 自动注册，gpui_kit::init
         // 已转发），不再需要应用层手动 render_dialog_layer / render_notification_layer
 
-        // 根布局：h_flex 顶层（活动栏 48px + 右侧主内容区填满剩余）
-        //
-        // 修复历程（7 个 commit，前 6 个失败）：
-        //   1. 早期 size_full() / flex_1() 各种尝试 → 失败
-        //   2. 扁平化 5→3 层嵌套 → 失败
-        //   3. SapApp 根 size_full → absolute().inset_0()（绕过 Entity 边界）→ 部分改善
-        //      但 h_flex 默认 align-items 是 center（gpui-kit 故意这样设计，
-        //      让一行图标+标签水平居中），所以右侧 v_flex 被垂直居中、上下都有空白
-        //   4. 加 .items_stretch() → 让 column 子项拉满行高 ✓
-        //
-        // 最终方案：absolute().inset_0() + items_stretch()
-        //   - absolute().inset_0() 解决 Entity 边界 size_full() 失效
-        //   - items_stretch() 让右侧 v_flex 拉满 h_flex 高度
-        // 参考 gpui-kit 文档："A row whose children are columns says items_stretch()"
-        // Island 浮动布局（v1.5.7 方案 B，设置可切换，默认关）：开启时根底色换
-        // canvas 层（比 background 深一档、带 alpha 透 Mica），活动栏与右列各成
-        // 一块圆角浮岛；浮岛表面仍是 background（标题栏/MainPage 铺色不变、
-        // 浮岛内零改动），间隙透出 canvas。锁定页走经典布局不受影响。
-        let island = {
-            let s = AppState::global(cx).store.lock();
-            s.settings.island_layout
+        use crate::window_state::{self, WindowLayout};
+        let layout = if self.main_page.is_none() {
+            WindowLayout::Locked
+        } else if self.active_panel.is_some() {
+            WindowLayout::Panel
+        } else {
+            let store = AppState::global(cx).store.lock();
+            match store.settings.view_mode {
+                ViewMode::Full => WindowLayout::Full,
+                ViewMode::Simple => WindowLayout::Compact {
+                    visible: store
+                        .credentials
+                        .iter()
+                        .filter(|item| !store.settings.hidden_in_simple.contains(&item.id))
+                        .count(),
+                },
+            }
         };
+        window_state::update_layout(layout, window, cx);
+
+        // 返回连接列表时恢复键盘导航。
+        let workspace_visible = self.active_panel.is_none() && self.main_page.is_some();
+        if workspace_visible && !self.workspace_visible {
+            if let Some(page) = &self.main_page {
+                let focus = page.focus_handle(cx);
+                window.defer(cx, move |window, cx| focus.focus(window, cx));
+            }
+        }
+        self.workspace_visible = workspace_visible;
 
         let root = h_flex()
             .id("sap-app")
@@ -1241,7 +1135,7 @@ impl Render for SapApp {
             // 主界面态打字即搜（type_to_search，仅凭据页生效）
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" && this.active_panel.is_some() {
-                    this.close_panel_impl(cx);
+                    this.request_close_panel(window, cx);
                 } else if event.keystroke.modifiers.control
                     && event.keystroke.key == "f"
                     && this.active_panel.is_some()
@@ -1264,103 +1158,18 @@ impl Render for SapApp {
             .on_action(cx.listener(Self::show_about))
             .on_action(cx.listener(Self::open_command_palette))
             .on_action(cx.listener(Self::open_script_library))
-            .bg(if island {
-                tokens::island_canvas(cx)
-            } else {
-                cx.theme().background
-            });
-        // island 拓扑竖排（顶岛在上、rail+内容岛在下），classic 保持横排
-        let root = if island { root.flex_col() } else { root };
+            .bg(cx.theme().popover);
 
         if let Some(page) = self.main_page.clone() {
-            // 已解锁：左侧活动栏（48px）+ 右侧主内容区（占满剩余）
-            // 右侧 = TitleBar（面板态含返回+标题）+ (面板 or MainPage)
-            let panel = self.active_panel.clone();
-
-            let right_content = if let Some(panel) = panel {
-                // 面板模式：标题条合一后，返回按钮/标题已并入自绘标题栏
-                //（render_title_bar 的 panel_title 分支），这里只剩内容容器
-                //（relative：供面板内视图 absolute().inset_0() 锚定）
+            let view = self.active_panel.clone().unwrap_or_else(|| page.into());
+            root.child(
                 v_flex()
                     .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .child(div().flex_1().min_h_0().min_w_0().relative().child(panel))
-            } else {
-                // 正常模式：MainPage
-                // wrapper 加 relative：MainPage 根用 absolute().inset_0() 锚定到此容器
-                //（Entity 边界处 flex_1/size_full 高度解析不可靠——同 SapApp 根的修法）
-                v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .child(div().flex_1().min_h_0().min_w_0().relative().child(page))
-            };
-
-            if !island {
-                // classic：rail + 右列（标题栏 + 内容）边到边，v1.5.x 原布局
-                root.child(self.render_activity_bar(cx)).child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .min_h_0()
-                        // 自绘标题栏：拖拽区 + 面板态返回/标题 + 窗口三键
-                        .child(self.render_title_bar(cx, false, self.panel_title.clone()))
-                        .child(right_content),
-                )
-            } else {
-                // island（v1.5.7 方案 Y 贴边 chrome + 浮动内容岛）：
-                // rail 直角贴边通高（同 classic 形态）；顶岛取消——搜索/拖拽/
-                // 窗控为内容区上方的一条透明细 chrome 行（窗控贴窗口右上角、
-                // 拖拽区最大化，参考 Win11 原生与 JLInking 式「直角 chrome +
-                // 浮起内容」语言）。「岛」只保留给内容区：canvas 之上浮动
-                // 圆角内容岛，层级 = rail(贴边) < canvas < 内容岛(浮)。
-                // 搜索框仅凭据页显示（v1.5.7 回退）；面板返回/标题仍在内容岛
-                // header（render_panel_header）。内容岛自铺背景 + 圆角
-                //（overflow_hidden 是矩形裁切，页面根经 tokens::page_bg 透明）
-                let mut content_island = v_flex()
-                    .flex_1()
                     .min_w_0()
                     .min_h_0()
-                    .mt(px(tokens::ISLAND_GAP))
-                    .ml(px(tokens::ISLAND_GAP))
-                    .mr(px(tokens::ISLAND_GAP))
-                    .mb(px(tokens::ISLAND_GAP))
-                    .rounded(cx.theme().radius_lg)
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().background)
-                    .overflow_hidden();
-                if let Some(title) = self.panel_title.clone() {
-                    content_island = content_island.child(self.render_panel_header(cx, title));
-                }
-
-                root.child(
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .min_h_0()
-                        .items_stretch()
-                        .child(self.render_activity_bar(cx))
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .min_h_0()
-                                // 顶部细 chrome 行：无岛容器、透明底（canvas 透出），
-                                // 右缘直达窗口边——窗控贴右上角（Win11 原生习惯）。
-                                // 左缘补 ISLAND_GAP：行内容与内容岛左缘共线（spine 对齐）
-                                .child(
-                                    self.title_chrome_row(cx, false, false)
-                                        .pl(px(tokens::ISLAND_GAP)),
-                                )
-                                .child(content_island.child(right_content)),
-                        ),
-                )
-            }
-            // 弹窗/通知层 v0.7.0 由 kit 插件统一渲染（见 render 顶部说明）。
-            // 行为差异：弹窗遮罩由「仅活动栏右侧」变为全窗范围
-            //（Dialog 居中坐标仍以窗口为准，弹窗本体的定位不受影响）
+                    .child(self.render_title_bar(cx, self.panel_title.clone()))
+                    .child(div().flex_1().min_h_0().min_w_0().relative().child(view)),
+            )
             .into_any_element()
         } else {
             // 锁定：精简标题栏（无应用名/锁定/置顶）+ 解锁页占满剩余空间
@@ -1381,7 +1190,7 @@ impl Render for SapApp {
                         .flex_1()
                         .min_w_0()
                         .min_h_0()
-                        .child(self.render_title_bar(cx, true, None))
+                        .child(self.render_title_bar(cx, None))
                         .child(
                             div()
                                 .flex_1()
@@ -1462,6 +1271,63 @@ mod smoke_tests {
         });
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
+        });
+    }
+
+    #[test]
+    fn smoke_connection_list_and_editor_render() {
+        let mut cx = gpui_kit::TestAppContext::build(gpui_kit::TestDispatcher::new(0), None);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            AppState::init(cx);
+            AppState::global(cx).store.lock().credentials = vec![sap_backend::models::Credential {
+                id: "sample-connection".into(),
+                display_name: Some("示例 SAP 开发系统".into()),
+                connection_id: "DEMO DEV".into(),
+                system_id: "ABC".into(),
+                client: "030".into(),
+                username: "DEMO_USER".into(),
+                environment: "development".into(),
+                language: "ZH".into(),
+                ..Default::default()
+            }];
+        });
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let app = cx.new(|cx| SapApp::new(window, cx));
+            app.update(cx, |app, cx| {
+                app.unlock(super::MasterSecret::new("sample".to_owned()), window, cx);
+            });
+            gpui_kit::component::Root::new(app, window, cx)
+        });
+        let initial = cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.viewport_size()
+        });
+        let simple = cx
+            .debug_bounds("simple-connection-row")
+            .expect("simple row painted");
+        assert!(simple.size.width >= initial.width - gpui_kit::px(40.));
+
+        cx.update(|window, cx| {
+            AppState::global(cx).store.lock().settings.view_mode = super::ViewMode::Full;
+            let page = AppState::global(cx)
+                .main_page
+                .as_ref()
+                .and_then(|page| page.upgrade())
+                .unwrap();
+            page.update(cx, |_, cx| cx.notify());
+            window.draw(cx).clear(cx);
+            assert_eq!(window.viewport_size(), initial);
+        });
+        let full = cx
+            .debug_bounds("full-connection-row")
+            .expect("full row painted");
+        assert!(full.size.width >= initial.width - gpui_kit::px(40.));
+
+        cx.update(|window, cx| {
+            super::open_credential_panel(Some("sample-connection".into()), window, cx);
+            window.draw(cx).clear(cx);
+            assert_eq!(window.viewport_size(), initial);
         });
     }
 
