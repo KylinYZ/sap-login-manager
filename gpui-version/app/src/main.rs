@@ -5,6 +5,8 @@
 mod native_integration;
 mod state;
 mod ui;
+#[cfg(windows)]
+mod upgrade_exit;
 mod window_state;
 
 use gpui_kit::assets::AllAssets;
@@ -73,7 +75,6 @@ fn enforce_single_instance() -> windows_sys::Win32::Foundation::HANDLE {
     let handle = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
     if handle.is_null() {
         // 互斥创建失败（权限/资源异常）不拦启动，退化为旧行为
-        log::warn!("单实例互斥创建失败，允许多实例运行");
         return std::ptr::null_mut();
     }
     // 初次创建时 GetLastError 为 0；互斥已存在 = 已有实例在运行
@@ -187,13 +188,22 @@ fn install_file_logger() {
 }
 
 fn main() {
+    // 先占用单实例互斥，再判断安装是否进行中，与安装器的检查顺序配合。
+    let _single_instance_guard = enforce_single_instance();
+    #[cfg(windows)]
+    if !preview_mode() && upgrade_exit::setup_is_running() {
+        return;
+    }
+
     // 日志设施先行安装：后续所有 log::*!（含 backend crate）才会真正落盘
     install_file_logger();
     // panic 日志（后续任何 panic 都会写入 data/panic.log）
     install_panic_logger();
 
-    // 单实例互斥：已有实例运行时唤起其窗口并退出（句柄持有至进程结束）
-    let _single_instance_guard = enforce_single_instance();
+    #[cfg(windows)]
+    if _single_instance_guard.is_null() {
+        log::warn!("单实例互斥创建失败，允许多实例运行");
+    }
 
     // AllAssets 嵌入完整 Lucide 图标目录（1830 个），供 assets::IconName 全量枚举使用
     let app = gpui_kit::application().with_assets(AppAssets);
@@ -213,8 +223,7 @@ fn main() {
         }
 
         // Windows 原生集成：托盘与全局热键拆开初始化（v5 Should #17）。
-        // 托盘建成但热键被占用 → 只降级热键；托盘也失败 → 关闭到托盘失效，
-        // 两种情况都必须给用户可见提示，不能只写 no-op warn。
+        // 热键注册失败时仍可从托盘恢复，托盘不可用时从任务栏恢复。
         #[cfg(windows)]
         let startup_notice: Option<String> = if preview_mode() {
             None
@@ -227,7 +236,7 @@ fn main() {
                 }
                 Err(e) => {
                     log::warn!("托盘初始化失败：{e}");
-                    Some(tf("托盘初始化失败：{e}。关闭窗口将直接退出应用。", &[&e]))
+                    Some(tf("托盘初始化失败：{e}。关闭窗口后可从任务栏恢复。", &[&e]))
                 }
             }
         };
@@ -272,7 +281,10 @@ fn main() {
                         window.push_notification(msg.clone(), cx);
                     }
                     window.on_window_should_close(cx, |window, cx| {
-                        crate::ui::can_close_window(window, cx) && should_close_window(window, cx)
+                        if crate::ui::can_close_window(window, cx) {
+                            finish_window_close(window, cx);
+                        }
+                        false
                     });
                 })
                 .expect("failed to update window");
@@ -281,14 +293,18 @@ fn main() {
     });
 }
 
-/// 已确认关窗时，沿用标题栏关闭按钮的保存与托盘行为。
+/// 关窗只收起当前窗口，保留已解锁的会话。
 pub(crate) fn finish_window_close(window: &mut Window, cx: &mut App) {
-    if should_close_window(window, cx) {
-        window.remove_window();
+    window_state::persist_current_bounds(window, cx);
+    #[cfg(windows)]
+    if AppState::global(cx).native.is_some() {
+        native_integration::hide_main_window(window);
+        return;
     }
+    window.minimize_window();
 }
 
-/// 从“退出”菜单显式结束应用，即使设置了关窗后最小化到托盘。
+/// 从“退出”菜单显式结束应用。
 pub(crate) fn exit_window(window: &mut Window, cx: &mut App) {
     if crate::ui::can_finish_window(window, cx, true) {
         finish_window_exit(window, cx);
@@ -298,17 +314,4 @@ pub(crate) fn exit_window(window: &mut Window, cx: &mut App) {
 pub(crate) fn finish_window_exit(window: &mut Window, cx: &mut App) {
     window_state::persist_current_bounds(window, cx);
     cx.quit();
-}
-
-fn should_close_window(window: &mut Window, cx: &mut App) -> bool {
-    window_state::persist_current_bounds(window, cx);
-    #[cfg(windows)]
-    {
-        let state = AppState::global(cx);
-        if state.native.is_some() && state.store.lock().settings.close_to_tray {
-            native_integration::hide_main_window(window);
-            return false;
-        }
-    }
-    true
 }

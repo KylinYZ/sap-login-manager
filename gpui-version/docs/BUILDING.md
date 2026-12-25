@@ -46,6 +46,6 @@ $output = Join-Path (Get-Location).Path 'target\installer'
 if ($LASTEXITCODE -ne 0) { throw "安装包编译失败，退出码 $LASTEXITCODE" }
 ```
 
-安装包输出到 target/installer/，随包附使用说明和连接配置示例。GitHub Actions 支持手动触发便携版构建，推送 v* 标签会触发构建并生成 Release 草稿。 [工作流](../../.github/workflows/build-gpui.yml)
+安装包输出到 target/installer/，随包附使用说明和连接配置示例。GitHub Actions 支持手动构建便携版和 x64 安装包。推送 v* 标签时，两种包都会加入 Release 草稿。 [工作流](../../.github/workflows/build-gpui.yml)
 
 界面使用 GPUI 和 gpui-kit。vendor/ 中的 gpui-pre-windows 与 rustix 是工作区使用的本地补丁。项目和第三方许可证随源码分发。 [gpui-kit](https://github.com/longbridge/gpui-component) · [项目许可证](../../LICENSE)

@@ -650,8 +650,11 @@ fn iso_to_lang_key(v: &str) -> String {
 ///  -hostname=h -serviceno=3200 -sysname=显示名 -maxgui`
 pub fn credential_to_sapshcut(cred: &Credential, password: &str) -> String {
     // sapshcut 不一定在 PATH 中，写完整路径（含空格时引号包裹）
-    let exe = detect_sapshcut_path();
-    let mut parts: Vec<String> = vec![quote_value(&exe)];
+    format_sapshcut_command(cred, password, &detect_sapshcut_path())
+}
+
+fn format_sapshcut_command(cred: &Credential, password: &str, exe: &str) -> String {
+    let mut parts: Vec<String> = vec![quote_value(exe)];
     let mut push = |flag: &str, v: &str| {
         if !v.is_empty() {
             parts.push(format!("-{}={}", flag, quote_value(v)));
@@ -1106,8 +1109,14 @@ sapshcut -system=QAS -client=200 -user=B -msghost=ms -group=TEST\r\n";
             system_number: "00".to_string(),
             ..Default::default()
         };
-        let line = credential_to_sapshcut(&cred, "pw1");
-        assert!(line.starts_with('"'), "exe 路径应加引号: {line}");
+        let exe = r"C:\Program Files\SAP\FrontEnd\SAPGUI\sapshcut.exe";
+        let line = format_sapshcut_command(&cred, "pw1", exe);
+        assert!(line.starts_with(concat!(
+            r#""C:\\Program Files\\SAP\\FrontEnd\\SAPGUI\\sapshcut.exe""#,
+            " "
+        )));
+        let fallback = format_sapshcut_command(&cred, "pw1", "sapshcut.exe");
+        assert!(fallback.starts_with("sapshcut.exe "));
         assert!(line.contains("-maxgui"));
         assert!(line.contains("-sysname="));
         // 含空格的连接名应加引号

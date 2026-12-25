@@ -600,7 +600,7 @@ impl MainPage {
             .collect()
     }
 
-    /// 是否有登录任务进行中（自动锁定据此跳过，避免打断批量登录）
+    /// 是否有登录任务进行中（凭据表单据此禁用登录按钮）
     pub(crate) fn is_logging_in(&self) -> bool {
         self.logging_in
     }
@@ -1306,10 +1306,9 @@ impl MainPage {
                 page.clear_selection(cx);
                 match result {
                     Ok(n) => window
-                        .push_notification(tf("批量登录完成：成功 {n} 个", &[&n.to_string()]), cx),
+                        .push_notification(tf("已发起 {n} 条 SAP 登录", &[&n.to_string()]), cx),
                     Err(e) => {
-                        // v5 Should #11：后端错误文案已带「已成功登录 N 个，请勿重复登录」，
-                        // 这里再点明部分会话可能已打开，避免用户重试开出重复会话
+                        // 部分请求可能已启动 SAP GUI，先检查窗口再决定如何重试。
                         super::show_operation_error(
                             window,
                             cx,
@@ -2186,8 +2185,6 @@ impl MainPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // 本页拦截的快捷键不会冒泡到根视图，在此单独记录活动（自动锁定计时）
-        crate::state::touch_activity(cx);
         let key: &str = event.keystroke.key.as_ref();
         let mods = &event.keystroke.modifiers;
         let simple = AppState::global(cx).store.lock().settings.view_mode == ViewMode::Simple;

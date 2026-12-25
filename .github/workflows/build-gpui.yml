@@ -9,6 +9,8 @@ on:
 jobs:
   build:
     runs-on: windows-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout
@@ -29,45 +31,85 @@ jobs:
       # 测试门禁（健康度整改 Step C）：单测（含 UI 冒烟）不通过则中止出包
       - name: Run tests
         working-directory: gpui-version
-        run: cargo test --workspace --release
+        run: cargo test --locked --workspace --release
 
       - name: Build x86
         working-directory: gpui-version
-        run: cargo build --release --target i686-pc-windows-msvc -p sap-login-manager-gpui
+        run: cargo build --locked --release --target i686-pc-windows-msvc -p sap-login-manager-gpui
 
       - name: Build x64
         working-directory: gpui-version
-        run: cargo build --release -p sap-login-manager-gpui
+        run: cargo build --locked --release -p sap-login-manager-gpui
+
+      - name: Build x64 installer
+        working-directory: gpui-version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $innoVersion = '6.7.4'
+          $innoTag = 'is-' + $innoVersion.Replace('.', '_')
+          $innoDir = Join-Path $env:RUNNER_TEMP 'sap-login-manager-inno'
+          $innoInstaller = Join-Path $env:RUNNER_TEMP "innosetup-$innoVersion.exe"
+          $chinese = Join-Path $env:RUNNER_TEMP 'ChineseSimplified.isl'
+          Invoke-WebRequest -Uri "https://github.com/jrsoftware/issrc/releases/download/$innoTag/innosetup-$innoVersion.exe" -OutFile $innoInstaller
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/jrsoftware/issrc/$innoTag/Files/Languages/Unofficial/ChineseSimplified.isl" -OutFile $chinese
+          $process = Start-Process -FilePath $innoInstaller -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', ('/DIR="' + $innoDir + '"') -WindowStyle Hidden -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Inno Setup installation failed with exit code $($process.ExitCode)." }
+          $compiler = (Resolve-Path -LiteralPath (Join-Path $innoDir 'ISCC.exe')).Path
+          $releaseExe = (Resolve-Path -LiteralPath 'target/release/sap-login-manager-gpui.exe').Path
+          $manifest = Get-Content -LiteralPath 'Cargo.toml' -Raw
+          $versionMatch = [regex]::Match($manifest, '(?m)^version\s*=\s*"([^"\r\n]+)"')
+          if (-not $versionMatch.Success) { throw 'Cargo.toml is missing the workspace version.' }
+          $appVersion = $versionMatch.Groups[1].Value
+          $output = Join-Path (Get-Location).Path 'target/installer'
+          & $compiler "/DAppVersion=$appVersion" "/DReleaseExe=$releaseExe" "/DChineseMessages=$chinese" "/O$output" 'packaging/SAPLoginManager.iss'
+          if ($LASTEXITCODE -ne 0) { throw "Installer compilation failed with exit code $LASTEXITCODE." }
 
       - name: Build ARM64 (native for Windows on ARM / Parallels on Apple Silicon)
         working-directory: gpui-version
-        run: cargo build --release --target aarch64-pc-windows-msvc -p sap-login-manager-gpui
+        run: cargo build --locked --release --target aarch64-pc-windows-msvc -p sap-login-manager-gpui
 
       - name: Collect artifacts
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           Copy-Item "gpui-version/target/i686-pc-windows-msvc/release/sap-login-manager-gpui.exe" "sap-login-manager-gpui-x86.exe"
           Copy-Item "gpui-version/target/release/sap-login-manager-gpui.exe" "sap-login-manager-gpui-x64.exe"
           Copy-Item "gpui-version/target/aarch64-pc-windows-msvc/release/sap-login-manager-gpui.exe" "sap-login-manager-gpui-arm64.exe"
+          Copy-Item 'gpui-version/target/installer/SAPLoginManager-*-x64-Setup.exe' .
           Get-ChildItem *.exe | Select-Object Name, Length
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: gpui-windows-binaries
+          if-no-files-found: error
           path: |
             sap-login-manager-gpui-x86.exe
             sap-login-manager-gpui-x64.exe
             sap-login-manager-gpui-arm64.exe
+            SAPLoginManager-*-x64-Setup.exe
+
+      - name: Check for an existing release
+        if: startsWith(github.ref, 'refs/tags/v')
+        id: release-check
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tags = gh api "repos/$env:GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name'
+          if ($LASTEXITCODE -ne 0) { throw 'Could not check existing releases.' }
+          "exists=$(([bool]($tags -contains $env:GITHUB_REF_NAME)).ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
 
       - name: Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') && steps.release-check.outputs.exists == 'false'
         uses: softprops/action-gh-release@v2
         with:
           files: |
             sap-login-manager-gpui-x86.exe
             sap-login-manager-gpui-x64.exe
             sap-login-manager-gpui-arm64.exe
+            SAPLoginManager-*-x64-Setup.exe
           body: |
             SAP Login Manager (GPUI 版) Windows 构建产物
 
@@ -76,7 +118,9 @@ jobs:
             - `sap-login-manager-gpui-arm64.exe`:ARM64 原生,适用于 Windows 11 on ARM(Parallels on Apple Silicon 等)
               实测:ARM64 原生内存占用约 28MB(对比 x64 模拟层运行约 50MB),跨架构 COM 驱动 x64 SAP GUI 一键登录验证通过
 
-            免安装单文件、无运行时依赖;便携模式,数据存于 exe 同目录 `data\`
+            - `SAPLoginManager-*-x64-Setup.exe`: x64 安装包
+
+            便携版数据存于 EXE 同目录 `data\`。安装版数据存于当前用户的 `%LOCALAPPDATA%\SAPLoginManager\data`。
           draft: true
           prerelease: ${{ contains(github.ref, 'rc') || contains(github.ref, 'beta') }}
         env:

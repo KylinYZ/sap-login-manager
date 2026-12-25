@@ -9,7 +9,8 @@
 use std::thread;
 use std::time::Duration;
 
-use windows::core::BSTR;
+use windows::core::{IUnknown, Interface, BSTR};
+use windows::Win32::Foundation::MK_E_UNAVAILABLE;
 use windows::Win32::System::Com::{
     IDispatch, DISPATCH_METHOD, DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT,
 };
@@ -17,29 +18,19 @@ use windows::Win32::System::Variant::VARIANT;
 
 use super::com::{self, ComRuntime};
 use super::model::ScriptAction;
-use super::ScriptError;
+use super::{ScriptError, SessionIdentity};
 
-/// 已打开会话的摘要信息（会话感知执行用）。
-#[derive(Debug, Clone)]
-pub struct SessionInfo {
-    /// 连接下标（GuiApplication.Children(i)）
-    pub connection: usize,
-    /// 会话下标（GuiConnection.Children(j)）
-    pub session: usize,
-    /// 系统标识（如 DEV/PRD）
-    pub system: String,
-    /// Client（如 100）
-    pub client: String,
-    /// 登录账号
-    pub user: String,
+/// Keep a COM handle to the actual session instead of reattaching by index.
+pub(super) struct LiveSession {
+    session: IDispatch,
+    identity: IUnknown,
+    pub target: SessionIdentity,
 }
 
-/// 已附着的 SAP GUI 脚本会话。
-pub struct SapScriptEngine {
-    /// 持有 STA 生命周期，drop 时反初始化 COM
+pub(super) struct SessionTracker {
+    pub before: Vec<LiveSession>,
+    // Drop the baseline COM references before leaving the apartment.
     _com: ComRuntime,
-    /// 当前会话（GuiSession）
-    session: IDispatch,
 }
 
 /// 取 GuiApplication（SapGuiAuto.GetScriptingEngine()）。
@@ -56,7 +47,9 @@ fn child_count(disp: &IDispatch) -> Result<usize, ScriptError> {
     let coll = extract_dispatch(&coll_v)?;
     let n_v = com::invoke(&coll, "Count", DISPATCH_PROPERTYGET, &[])
         .map_err(|e| ScriptError::Com(e.to_string()))?;
-    Ok(variant_to_i32(&n_v).unwrap_or(0).max(0) as usize)
+    variant_to_i32(&n_v)
+        .and_then(|count| usize::try_from(count).ok())
+        .ok_or_else(|| ScriptError::Com("无法读取 SAP 会话集合数量".into()))
 }
 
 /// 取 Children(i)（与现有 attach 同姿势，参数化属性按方法调用）。
@@ -69,61 +62,67 @@ fn child_at(disp: &IDispatch, idx: usize) -> Result<IDispatch, ScriptError> {
     extract_dispatch(&v)
 }
 
-impl SapScriptEngine {
-    /// 附着到当前 SAP GUI 的第一个连接 / 第一个会话。
-    pub fn attach() -> Result<Self, ScriptError> {
-        Self::attach_to(0, 0)
-    }
+fn read_session_identity(session: &IDispatch) -> Result<SessionIdentity, ScriptError> {
+    let value = com::invoke(session, "Info", DISPATCH_PROPERTYGET, &[])
+        .map_err(|e| ScriptError::Com(e.to_string()))?;
+    let info = extract_dispatch(&value)?;
+    let read = |name: &str| -> Result<String, ScriptError> {
+        let value = com::invoke(&info, name, DISPATCH_PROPERTYGET, &[])
+            .map_err(|e| ScriptError::Com(e.to_string()))?;
+        variant_to_string(&value)
+            .ok_or_else(|| ScriptError::Com(format!("无法读取 SAP 会话 {name} 信息")))
+    };
+    Ok(SessionIdentity {
+        system: read("SystemName")?,
+        client: read("Client")?,
+        user: read("User")?,
+    })
+}
 
-    /// 附着到指定连接 / 会话（会话感知执行用）。
-    pub fn attach_to(conn_idx: usize, sess_idx: usize) -> Result<Self, ScriptError> {
+impl SessionTracker {
+    pub fn capture() -> Result<Self, ScriptError> {
         let com = ComRuntime::init().map_err(|e| ScriptError::Com(e.to_string()))?;
-        let sapgui = com::get_sapgui_object_with_retry().map_err(ScriptError::Com)?;
-        let app = get_application(&sapgui)?;
-        let conn = child_at(&app, conn_idx)?;
-        let session = child_at(&conn, sess_idx)?;
-        Ok(SapScriptEngine { _com: com, session })
+        let before = Self::scan()?;
+        Ok(Self { before, _com: com })
     }
 
-    /// 枚举当前 SAP GUI 的所有连接 / 会话，读每个会话的
-    /// `Info.SystemName / Client / User`（SAP GUI 需已启动且启用 scripting）。
-    pub fn enumerate_sessions() -> Result<Vec<SessionInfo>, ScriptError> {
-        // `_com` 绑定保持 STA 初始化到函数结束（仅生命周期守卫，不直接引用）
-        let _com = ComRuntime::init().map_err(|e| ScriptError::Com(e.to_string()))?;
-        let sapgui = com::get_sapgui_object_with_retry().map_err(ScriptError::Com)?;
+    pub fn scan() -> Result<Vec<LiveSession>, ScriptError> {
+        let sapgui = match com::get_sapgui_object() {
+            Ok(sapgui) => sapgui,
+            Err(e) if e.code() == MK_E_UNAVAILABLE => return Ok(Vec::new()),
+            Err(e) => return Err(ScriptError::Com(e.to_string())),
+        };
         let app = get_application(&sapgui)?;
-
         let mut out = Vec::new();
         for ci in 0..child_count(&app)? {
             let conn = child_at(&app, ci)?;
             for si in 0..child_count(&conn)? {
-                let sess = child_at(&conn, si)?;
-                let info_v = com::invoke(&sess, "Info", DISPATCH_PROPERTYGET, &[])
+                let session = child_at(&conn, si)?;
+                let target = read_session_identity(&session)?;
+                let identity = session
+                    .cast::<IUnknown>()
                     .map_err(|e| ScriptError::Com(e.to_string()))?;
-                let info = extract_dispatch(&info_v)?;
-                let read = |name: &str| -> String {
-                    com::invoke(&info, name, DISPATCH_PROPERTYGET, &[])
-                        .ok()
-                        .and_then(|v| variant_to_string(&v))
-                        .unwrap_or_default()
-                };
-                out.push(SessionInfo {
-                    connection: ci,
-                    session: si,
-                    system: read("SystemName"),
-                    client: read("Client"),
-                    user: read("User"),
+                out.push(LiveSession {
+                    session,
+                    identity,
+                    target,
                 });
             }
         }
         Ok(out)
     }
 
-    /// 执行整个脚本：先等界面加载（default_delay_ms），再依次执行动作。
-    ///
-    /// `log` 传入时逐动作落执行日志（成功 OK / 失败 ERR + 错误原文）。
+    pub fn was_open(&self, session: &LiveSession) -> bool {
+        self.before
+            .iter()
+            .any(|prior| prior.identity.as_raw() == session.identity.as_raw())
+    }
+}
+
+impl LiveSession {
     pub fn run_script(
         &self,
+        target: &SessionIdentity,
         actions: &[ScriptAction],
         default_delay_ms: u64,
         log: Option<&super::runlog::RunLog>,
@@ -131,6 +130,31 @@ impl SapScriptEngine {
         if default_delay_ms > 0 {
             thread::sleep(Duration::from_millis(default_delay_ms));
         }
+        // The user could have logged off in the same window during the delay.
+        if !target.matches(&read_session_identity(&self.session)?) {
+            return Err(ScriptError::Assert("SAP 会话身份已变化，脚本已停止".into()));
+        }
+        SapScriptEngine {
+            session: self.session.clone(),
+        }
+        .run_script(actions, default_delay_ms, log)
+    }
+}
+
+struct SapScriptEngine {
+    session: IDispatch,
+}
+
+impl SapScriptEngine {
+    /// 执行整个脚本：先等界面加载（default_delay_ms），再依次执行动作。
+    ///
+    /// `log` 传入时逐动作落执行日志（成功 OK / 失败 ERR + 错误原文）。
+    fn run_script(
+        &self,
+        actions: &[ScriptAction],
+        default_delay_ms: u64,
+        log: Option<&super::runlog::RunLog>,
+    ) -> Result<(), ScriptError> {
         for (idx, action) in actions.iter().enumerate() {
             let desc = action.describe();
             match self.run_action(action, default_delay_ms) {

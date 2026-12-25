@@ -45,7 +45,7 @@ use sap_backend::models::ViewMode;
 use secrecy::{ExposeSecret as _, SecretBox, SecretString};
 use zeroize::Zeroizing;
 
-/// 主密码/会话密码在 app 内传递的受保护类型：析构自动清零。
+/// 主密码在 app 内传递的受保护类型：析构自动清零。
 /// 全链路（SapApp → MainPage/CredentialForm/SettingsPage/UnlockPage）统一使用，
 /// 避免任何裸 `String` 副本滞留堆内存。
 pub type MasterSecret = Zeroizing<String>;
@@ -228,8 +228,6 @@ pub struct SapApp {
     focus_handle: FocusHandle,
     /// 运行时主密码（解锁后驻留内存；SecretString Drop 时自动清零，Debug 打码）
     master_password: Option<SecretString>,
-    /// 免密模式会话密码（本次运行内锁定后可快速解锁；应用关闭即失效）
-    session_password: Option<SecretString>,
     /// 解锁页（锁定时显示）
     unlock_page: Entity<unlock_page::UnlockPage>,
     /// 主界面（解锁后创建）
@@ -260,17 +258,17 @@ impl SapApp {
         let is_setup = !auth::is_password_set(&store).unwrap_or(true);
 
         let weak_app = cx.entity().downgrade();
-        let unlock_page = cx.new(|cx| {
-            // 冷启动无会话密码：免密模式仅本次运行内有效（对应 Tauri 版 sessionPwRef）
-            unlock_page::UnlockPage::new(is_setup, None, weak_app, window, cx)
-        });
-
-        // 自动锁定：后台循环按设置检查闲置时长（无操作 N 分钟后自动锁定）
-        Self::start_auto_lock_timer(window, cx);
+        let unlock_page =
+            cx.new(|cx| unlock_page::UnlockPage::new(is_setup, weak_app, window, cx));
 
         // 托盘 / 全局热键事件轮询泵（150ms，桥接原生 channel 事件到 GPUI 主循环）
         #[cfg(windows)]
         crate::native_integration::start_event_pump(window, cx);
+
+        #[cfg(windows)]
+        if !crate::preview_mode() && !cfg!(test) {
+            crate::upgrade_exit::listen(window, cx);
+        }
 
         // 根视图弱引用：供子视图直接打开面板（绕过 action 焦点链）
         AppState::global_mut(cx).weak_app = Some(cx.entity().downgrade());
@@ -289,7 +287,6 @@ impl SapApp {
         Self {
             focus_handle: cx.focus_handle(),
             master_password: None,
-            session_password: None,
             unlock_page,
             main_page: None,
             search_input: None,
@@ -302,59 +299,10 @@ impl SapApp {
         }
     }
 
-    /// 启动自动锁定后台循环：每 5 秒检查一次闲置时长（窗口存活期内运行一次）
-    fn start_auto_lock_timer(window: &mut Window, cx: &mut Context<Self>) {
-        cx.spawn_in(window, async move |this, window| {
-            loop {
-                window
-                    .background_executor()
-                    .timer(std::time::Duration::from_secs(5))
-                    .await;
-                let result = this.update_in(window, |app: &mut Self, window, cx| {
-                    app.check_auto_lock(window, cx);
-                });
-                // 窗口已关闭：退出循环
-                if result.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-
-    /// 闲置超时检查：已锁定 / 设置关闭 / 登录进行中则跳过；超时自动锁定
-    fn check_auto_lock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(main_page) = self.main_page.clone() else {
-            return;
-        };
-        let minutes = {
-            let store = AppState::global(cx).store.clone();
-            let s = store.lock();
-            s.settings.auto_lock_minutes
-        };
-        if minutes == 0 {
-            return;
-        }
-        // 批量登录可能长达数分钟，期间不锁定以免打断后台任务
-        if main_page.read(cx).is_logging_in() {
-            return;
-        }
-        let idle = AppState::global(cx).last_activity.borrow().elapsed();
-        if idle >= std::time::Duration::from_secs(minutes as u64 * 60) {
-            window.push_notification(t("已闲置超时，自动锁定"), cx);
-            self.lock(window, cx);
-        }
-    }
-
     /// 解锁成功：记录主密码并切换到主界面。
     /// 主密码以受保护类型（MasterSecret/SecretBox）传递：副本各自析构自动清零，
     /// 全链路不再保留裸 `String`。
     pub fn unlock(&mut self, password: MasterSecret, window: &mut Window, cx: &mut Context<Self>) {
-        let store = AppState::global(cx).store.clone();
-        let password_free = store.lock().settings.password_free;
-        if password_free {
-            self.session_password = Some(SecretBox::new(password.as_str().into()));
-        }
         self.master_password = Some(SecretBox::new(password.as_str().into()));
         let page = cx.new(|cx| main_page::MainPage::new(password, window, cx));
         AppState::global_mut(cx).main_page = Some(page.downgrade());
@@ -430,7 +378,7 @@ impl SapApp {
         self.open_panel(title, "add", form.into(), window, cx);
     }
 
-    /// 锁定：清除主密码并回到解锁页；免密模式保留会话密码供快速解锁
+    /// 锁定：清除主密码并回到解锁页
     pub fn lock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // SecretString Drop 时自动把缓冲区覆写为 0（显式置 None 触发）
         self.master_password = None;
@@ -445,31 +393,17 @@ impl SapApp {
         self.search_input = None;
         AppState::global_mut(cx).main_page = None;
 
-        let store = AppState::global(cx).store.clone();
-        let password_free = store.lock().settings.password_free;
-        if !password_free {
-            self.session_password = None;
-        }
-
-        // 重建解锁页（清空上次输入）；副本用 Zeroizing 包裹，析构自动清零
         let weak_app = cx.entity().downgrade();
-        let session_password = self
-            .session_password
-            .as_ref()
-            .map(|s| MasterSecret::new(s.expose_secret().to_string()));
-        self.unlock_page = cx
-            .new(|cx| unlock_page::UnlockPage::new(false, session_password, weak_app, window, cx));
+        self.unlock_page = cx.new(|cx| unlock_page::UnlockPage::new(false, weak_app, window, cx));
         cx.notify();
     }
 
     /// v5 Should #2：改主密码成功后强制重新认证。
     ///
-    /// 会话里 `master_password` / `session_password` / `MainPage.master_password`
+    /// 会话里 `master_password` / `MainPage.master_password`
     /// / 已打开表单的 `MasterSecret` 都是旧密码副本，逐个刷新会漏；统一回到
     /// 解锁页重建，避免此后所有写入一律 `BadMasterPassword` 却只提示「密码错误」。
     pub fn relock_after_password_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // 旧会话密码在新主密码下同样失效，免密模式也不得保留
-        self.session_password = None;
         self.lock(window, cx);
     }
 
@@ -683,7 +617,33 @@ impl SapApp {
 
     /// 锁定应用（快捷键 Ctrl+L 触发）
     fn lock_app_action(&mut self, _: &LockApp, window: &mut Window, cx: &mut Context<Self>) {
-        self.lock(window, cx);
+        self.request_lock(window, cx);
+    }
+
+    fn request_lock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.main_page.is_none() || window.has_active_dialog(cx) {
+            return;
+        }
+        if self.finish_is_busy(cx, true) {
+            show_operation_error(
+                window,
+                cx,
+                t("暂不能锁定"),
+                t("当前有操作正在进行。").into(),
+                t("请等待操作完成后再锁定。"),
+            );
+            return;
+        }
+        if self.has_unsaved_credential(cx) {
+            let app = cx.entity().downgrade();
+            credential_form::CredentialForm::confirm_discard(window, cx, move |window, cx| {
+                if let Some(app) = app.upgrade() {
+                    app.update(cx, |app, cx| app.lock(window, cx));
+                }
+            });
+        } else {
+            self.lock(window, cx);
+        }
     }
 
     /// 关于面板
@@ -853,7 +813,7 @@ impl SapApp {
         let landscape = self.active_panel
             .clone()
             .and_then(|panel| panel.downcast::<sap_import::SapImportPage>().ok())
-            .is_some_and(|page| page.read(cx).is_committing());
+            .is_some_and(|page| page.read(cx).is_committing(cx));
         #[cfg(windows)]
         let shortcut = self.active_panel
             .clone()
@@ -870,6 +830,17 @@ impl SapApp {
 
     fn active_form(&self) -> Option<Entity<credential_form::CredentialForm>> {
         self.active_panel.clone()?.downcast().ok()
+    }
+
+    fn finish_is_busy(&self, cx: &App, wait_for_login: bool) -> bool {
+        self.import_is_committing(cx)
+            || self.active_form().is_some_and(|form| form.read(cx).is_saving())
+            || (wait_for_login
+                && self.main_page.as_ref().is_some_and(|page| page.read(cx).is_logging_in()))
+    }
+
+    fn has_unsaved_credential(&self, cx: &App) -> bool {
+        self.active_form().is_some_and(|form| form.read(cx).is_dirty())
     }
 
     fn open_legacy_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -996,7 +967,7 @@ impl SapApp {
                         app.show_about(&ShowAbout, window, cx)
                     }))
                     .item(app_item(&app, t("锁定 (Ctrl+L)"), |app, window, cx| {
-                        app.lock(window, cx)
+                        app.request_lock(window, cx)
                     }))
                     .item(
                         PopupMenuItem::new(t("退出"))
@@ -1045,25 +1016,42 @@ pub(crate) fn can_close_window(window: &mut Window, cx: &mut App) -> bool {
     can_finish_window(window, cx, false)
 }
 
-pub(crate) fn can_finish_window(window: &mut Window, cx: &mut App, exiting: bool) -> bool {
+pub(crate) enum WindowFinish {
+    Ready,
+    Busy,
+    Unsaved(Entity<SapApp>),
+}
+
+#[cfg(windows)]
+pub(crate) fn window_finish_state(cx: &App) -> WindowFinish {
+    window_finish_state_for(cx, true)
+}
+
+fn window_finish_state_for(cx: &App, wait_for_login: bool) -> WindowFinish {
     let Some(app) = AppState::global(cx)
         .weak_app
         .as_ref()
         .and_then(WeakEntity::upgrade)
     else {
-        return true;
+        return WindowFinish::Ready;
     };
-    if app.read(cx).import_is_committing(cx) {
-        return false;
+    if app.read(cx).finish_is_busy(cx, wait_for_login) {
+        WindowFinish::Busy
+    } else if app.read(cx).has_unsaved_credential(cx) {
+        WindowFinish::Unsaved(app)
+    } else {
+        WindowFinish::Ready
     }
-    let Some(form) = app.read(cx).active_form() else {
-        return true;
+}
+
+pub(crate) fn can_finish_window(window: &mut Window, cx: &mut App, exiting: bool) -> bool {
+    let app = match window_finish_state_for(cx, exiting) {
+        WindowFinish::Ready => return true,
+        WindowFinish::Busy => return false,
+        WindowFinish::Unsaved(app) => app,
     };
-    if form.read(cx).is_saving() {
+    if window.has_active_dialog(cx) {
         return false;
-    }
-    if !form.read(cx).is_dirty() {
-        return true;
     }
     credential_form::CredentialForm::confirm_discard(window, cx, move |window, cx| {
         app.update(cx, |app, cx| app.close_panel_impl(cx));
@@ -1074,6 +1062,31 @@ pub(crate) fn can_finish_window(window: &mut Window, cx: &mut App, exiting: bool
         }
     });
     false
+}
+
+#[cfg(windows)]
+pub(crate) fn confirm_upgrade_exit(
+    app: Entity<SapApp>,
+    window: &mut Window,
+    cx: &mut App,
+    request_is_pending: impl Fn() -> bool + 'static,
+    on_keep: impl Fn(&mut Window, &mut App) + 'static,
+) {
+    credential_form::CredentialForm::confirm_discard_with_message(
+        window,
+        cx,
+        t("退出以继续安装？"),
+        t("有未保存的修改。继续编辑会中止本次安装，放弃修改将退出程序。"),
+        t("放弃修改并退出"),
+        on_keep,
+        move |window, cx| {
+            // 安装器可能已取消或超时，不能再丢弃用户输入。
+            if request_is_pending() {
+                app.update(cx, |app, cx| app.close_panel_impl(cx));
+                crate::finish_window_exit(window, cx);
+            }
+        },
+    );
 }
 
 impl Focusable for SapApp {
@@ -1124,8 +1137,6 @@ impl Render for SapApp {
             .inset_0()
             .items_stretch()
             .track_focus(&self.focus_handle)
-            // 自动锁定活动探针：未被子级消费的键鼠事件冒泡到根时重置闲置计时
-            .on_key_down(|_, _, cx| crate::state::touch_activity(cx))
             // Esc 返回主界面（2026-09-29 标题条合一配套）：面板打开时 Esc 关面板。
             // 不冲突性：弹窗/弹层打开时 Esc 由 gpui-kit Dialog/Popover 宿主消费、
             // 不会冒泡到这里；命令面板与凭据表单自带 Esc 处理并 stop_propagation。
@@ -1146,10 +1157,6 @@ impl Render for SapApp {
                     this.type_to_search(event, window, cx);
                 }
             }))
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                crate::state::touch_activity(cx)
-            })
-            .on_mouse_move(|_, _, cx| crate::state::touch_activity(cx))
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::open_sap_import))
             .on_action(cx.listener(Self::open_export))
@@ -1176,8 +1183,8 @@ impl Render for SapApp {
             //
             // 整体绘制在高优先级 deferred 层（300 > gpui-kit tooltip 浮层的 200）：
             // tooltip 浮层挂在 Root 顶层且无公开的清除 API，悬停元素触发 tooltip
-            // 后若被自动锁定卸载（如空闲超时锁定时鼠标正停在按钮上），浮层会
-            // 残留在锁定页上方持续显示（上游修复 PR #2659 已被放弃，暂无库层
+            // 后若在按 Ctrl+L 时被卸载，浮层会残留在锁定页上方持续显示
+            // （上游修复 PR #2659 已被放弃，暂无库层
             // 修复）。这里用更高绘制优先级的锁定层盖住残留浮层；解锁回主界面
             // 后悬停机制自动恢复，无需额外处理。
             // 背景垫同色不透明底：Mica 模式下页面背景带 alpha，盖不住不透明的
@@ -1376,7 +1383,6 @@ mod smoke_tests {
                 app.main_page = Some(page.clone());
                 AppState::global_mut(cx).main_page = Some(page.downgrade());
                 app.master_password = Some(secrecy::SecretBox::new("secret".into()));
-                app.session_password = Some(secrecy::SecretBox::new("secret".into()));
                 app.active_panel = Some(cx.new(|_| EmptyTestView).into());
                 app.panel_title = Some("编辑凭据".to_string());
                 app.panel_kind = Some("add");
@@ -1387,8 +1393,6 @@ mod smoke_tests {
                 assert!(app.search_input.is_none(), "锁定未清 search_input");
                 assert!(app.main_page.is_none(), "锁定未清 main_page 实体");
                 assert!(app.master_password.is_none(), "锁定未清主密码副本");
-                // 免密关闭时会话密码也必须一并清除
-                assert!(app.session_password.is_none(), "锁定未清会话密码副本");
                 assert!(
                     AppState::global(cx).main_page.is_none(),
                     "锁定未清 AppState.main_page 全局引用"

@@ -15,7 +15,7 @@ use gpui_kit::component::{
     menu::{DropdownMenu as _, PopupMenuItem},
     switch::Switch,
     table::{DataTable, TableState},
-    v_flex, ActiveTheme as _, Icon, Sizable as _, WindowExt as _,
+    v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _,
 };
 use gpui_kit::*;
 use sap_backend::bat_parser::{self, BatDraft, LandscapeMatch};
@@ -50,6 +50,8 @@ pub struct BackupImportPanel {
     group_id: Option<String>,
     /// 自定义分组列表（构造时快照，用于目标分组下拉）
     custom_groups: Vec<Group>,
+    /// 后台验证/导入期间阻止关闭、锁定和切换面板。
+    committing: bool,
     pw_state: Entity<InputState>,
     pw_for_click: Entity<InputState>,
     weak_app: WeakEntity<SapApp>,
@@ -78,6 +80,7 @@ impl BackupImportPanel {
             overwrite: false,
             group_id: None,
             custom_groups,
+            committing: false,
             pw_state,
             pw_for_click,
             weak_app,
@@ -89,10 +92,22 @@ impl BackupImportPanel {
         self.source = source;
     }
 
+    pub(in crate::ui) fn is_committing(&self) -> bool {
+        self.committing
+    }
+
+    #[cfg(test)]
+    pub(in crate::ui) fn set_committing_for_test(&mut self, committing: bool) {
+        self.committing = committing;
+    }
+
     /// 用系统对话框选择备份文件并解析预览（异步：rfd 模态循环 + 文件 IO 不阻塞主线程）。
     /// 用户取消（None）静默返回，不与「文件损坏」混为一谈；解析失败时
     /// 把 serde 的具体错误带进提示，用户能知道是哪个字段不合法。
     fn pick_file(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.committing {
+            return;
+        }
         cx.spawn_in(window, async move |this, window| {
             let parsed = window
                 .background_executor()
@@ -134,6 +149,9 @@ impl BackupImportPanel {
     /// 用系统对话框选择 BAT 脚本（支持多选）并解析为凭据草稿
     ///（异步：文件读取、GBK 解码、Landscape 加载与补全均不阻塞主线程）
     fn pick_bat(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.committing {
+            return;
+        }
         cx.spawn_in(window, async move |this, window| {
             let outcome = window
                 .background_executor()
@@ -583,44 +601,46 @@ impl Render for BackupImportPanel {
                             .text_color(cx.theme().muted_foreground)
                             .child(t("主密码")),
                     )
-                    .child(Input::new(&pw_state)),
+                    .child(Input::new(&pw_state).disabled(self.committing)),
             )
             // 确认按钮（主密码验证与导入均为 Argon2 密集操作，后台执行
             // 避免长阻塞主线程导致 RefCell 借用冲突闪退）
             .child(
                 Button::new("backup-import-confirm")
                     .primary()
-                    .label(t("验证并导入"))
+                    .disabled(self.committing)
+                    .label(t(if self.committing { "正在导入…" } else { "验证并导入" }))
                     .w_full()
-                    .on_click(move |_, window, cx| {
-                        // v4 Should #15：面板主密码副本受 Zeroizing 保护，并清空输入缓冲
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.committing {
+                            return;
+                        }
+                        // 密码副本用完清零，导入失败则保留输入供用户修正。
                         let pw = zeroize::Zeroizing::new(
                             pw_for_click.read(cx).value().to_string(),
                         );
-                        pw_for_click.update(cx, |s, cx| {
-                            s.set_value(String::new(), window, cx)
-                        });
-                        if pw.is_empty() {
-                            window.push_notification(t("请输入主密码"), cx);
+                        let validation = if pw.is_empty() {
+                            Some((t("请输入主密码"), t("请填写主密码后重试。")))
+                        } else if is_bat {
+                            drafts.is_empty().then(|| (t("未选择 BAT 文件"), t("请先选择导入文件。")))
+                        } else if bundle.is_none() {
+                            Some((t("未选择备份文件"), t("请先选择导入文件。")))
+                        } else {
+                            None
+                        };
+                        if let Some((message, next_step)) = validation {
+                            crate::ui::show_operation_error(window, cx, t("导入失败"), message.into(), next_step);
                             return;
                         }
                         let store = AppState::global(cx).store.clone();
-                        if is_bat {
-                            if drafts.is_empty() {
-                                window.push_notification(t("未选择 BAT 文件"), cx);
-                                return;
-                            }
-                        } else if bundle.is_none() {
-                            window.push_notification(t("未选择备份文件"), cx);
-                            return;
-                        }
                         let weak_app = weak_app.clone();
                         let (drafts, bundle, group_id) =
                             (drafts.clone(), bundle.clone(), group_id.clone());
-                        let wh = window.window_handle();
-                        cx.spawn(async move |cx| {
+                        this.committing = true;
+                        cx.notify();
+                        cx.spawn_in(window, async move |panel, window| {
                             // 后台执行：验证 + 导入
-                            let result: Result<(String, bool), String> = cx
+                            let result: Result<(String, bool), String> = window
                                 .background_executor()
                                 .spawn(async move {
                                     if is_bat {
@@ -693,30 +713,46 @@ impl Render for BackupImportPanel {
                                 .await;
 
                             // 回主线程：通知 + 刷新 + 关闭面板
-                            _ = wh.update(cx, |_, window, cx| match result {
-                                Ok((msg, close)) => {
-                                    window.push_notification(msg, cx);
-                                    if close {
-                                        if let Some(app) = weak_app.upgrade() {
-                                            app.update(cx, |app, cx| {
-                                                if let Some(page) = app.main_page.clone() {
-                                                    page.update(cx, |p, cx| p.refresh(cx));
-                                                }
-                                                app.active_panel = None;
-                                                app.panel_title = None;
-                                                app.panel_kind = None;
-                                                cx.notify();
-                                            });
+                            _ = window.update(|window, cx| {
+                                let Some(panel) = panel.upgrade() else {
+                                    return;
+                                };
+                                let succeeded = result.is_ok();
+                                panel.update(cx, |panel, cx| {
+                                    panel.committing = false;
+                                    if succeeded {
+                                        panel.pw_state.update(cx, |input, cx| {
+                                            input.set_value(String::new(), window, cx);
+                                        });
+                                    }
+                                    cx.notify();
+                                });
+                                match result {
+                                    Ok((msg, close)) => {
+                                        window.push_notification(msg, cx);
+                                        if close {
+                                            if let Some(app) = weak_app.upgrade() {
+                                                app.update(cx, |app, cx| {
+                                                    if let Some(page) = app.main_page.clone() {
+                                                        page.update(cx, |p, cx| p.refresh(cx));
+                                                    }
+                                                    app.close_panel_impl(cx);
+                                                });
+                                            }
                                         }
                                     }
-                                }
-                                Err(e) => {
-                                    window.push_notification(tf("导入失败：{e}", &[&e]), cx);
+                                    Err(e) => crate::ui::show_operation_error(
+                                        window,
+                                        cx,
+                                        t("导入失败"),
+                                        e,
+                                        t("请检查提示后重试，当前选择仍保留。"),
+                                    ),
                                 }
                             });
                         })
                         .detach();
-                    }),
+                    })),
             )
                     )
         )

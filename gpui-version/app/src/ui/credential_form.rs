@@ -275,19 +275,44 @@ impl CredentialForm {
         cx: &mut App,
         on_discard: impl Fn(&mut Window, &mut App) + 'static,
     ) {
+        Self::confirm_discard_with_message(
+            window,
+            cx,
+            t("放弃修改？"),
+            t("有未保存的修改。离开后，本次输入将丢失。"),
+            t("放弃修改"),
+            |_, _| {},
+            on_discard,
+        );
+    }
+
+    pub(super) fn confirm_discard_with_message(
+        window: &mut Window,
+        cx: &mut App,
+        title: &'static str,
+        message: &'static str,
+        discard_label: &'static str,
+        on_keep: impl Fn(&mut Window, &mut App) + 'static,
+        on_discard: impl Fn(&mut Window, &mut App) + 'static,
+    ) {
+        let on_keep = std::rc::Rc::new(on_keep);
         let on_discard = std::rc::Rc::new(on_discard);
         window.open_dialog(cx, move |dialog, _, _| {
+            let on_close = on_keep.clone();
+            let on_keep = on_keep.clone();
             let on_discard = on_discard.clone();
             dialog
-                .title(t("放弃修改？"))
+                .title(title)
                 .min_w(px(340.))
+                .on_close(move |_, window, cx| on_close(window, cx))
                 .content(move |content, _, _| {
+                    let on_keep = on_keep.clone();
                     let on_discard = on_discard.clone();
                     content.child(
                         v_flex()
                             .gap_3()
                             .pb_2()
-                            .child(div().child(t("有未保存的修改。离开后，本次输入将丢失。")))
+                            .child(div().child(message))
                             .child(
                                 h_flex()
                                     .justify_end()
@@ -295,12 +320,15 @@ impl CredentialForm {
                                     .child(
                                         Button::new("discard-keep")
                                             .label(t("继续编辑"))
-                                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                                            .on_click(move |_, window, cx| {
+                                                window.close_dialog(cx);
+                                                on_keep(window, cx);
+                                            }),
                                     )
                                     .child(
                                         Button::new("discard-confirm")
                                             .danger()
-                                            .label(t("放弃修改"))
+                                            .label(discard_label)
                                             .on_click(move |_, window, cx| {
                                                 window.close_dialog(cx);
                                                 on_discard(window, cx);
@@ -1476,6 +1504,41 @@ mod tests {
     use crate::state::AppState;
     use gpui_kit::component::{Root, WindowExt as _};
     use gpui_kit::{AppContext as _, TestAppContext, TestDispatcher};
+
+    #[test]
+    fn manual_lock_prompts_and_keeps_unsaved_credentials_when_cancelled() {
+        let mut cx = TestAppContext::build(TestDispatcher::new(0), None);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            AppState::init(cx);
+        });
+        let mut app_handle = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let app = cx.new(|cx| super::super::SapApp::new(window, cx));
+            app.update(cx, |app, cx| {
+                app.unlock(super::MasterSecret::new("offline test".into()), window, cx);
+                app.open_credential_inplace(None, window, cx);
+            });
+            app_handle = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = app_handle.expect("app created");
+        cx.update(|window, cx| {
+            let editor = app.read(cx).active_form().expect("credential form opened");
+            editor.update(cx, |form, cx| {
+                form.client.update(cx, |input, cx| input.set_value("030", window, cx));
+                form.dirty = true;
+            });
+            app.update(cx, |app, cx| {
+                app.lock_app_action(&super::super::LockApp, window, cx);
+            });
+            assert!(window.has_active_dialog(cx));
+            window.close_dialog(cx);
+            assert!(app.read(cx).main_page.is_some());
+            assert!(app.read(cx).active_form().is_some());
+            assert_eq!(editor.read(cx).client.read(cx).value().as_str(), "030");
+        });
+    }
 
     #[test]
     fn invalid_group_prompts_and_retains_landscape_draft() {

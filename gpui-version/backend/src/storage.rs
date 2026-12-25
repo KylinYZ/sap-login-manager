@@ -40,11 +40,17 @@ pub enum StorageError {
     SystemGroupProtected,
     #[error("分组不存在")]
     GroupNotFound,
-    #[error("读取 store.json 失败（{path}）：为保护原数据未写入空库，请检查文件占用或权限后重试。原因：{source}")]
+    #[error("读取凭据库文件失败（{path}）：为保护原数据未写入空库，请检查文件占用或权限后重试。原因：{source}")]
     StoreReadFailed {
         path: String,
         #[source]
         source: std::io::Error,
+    },
+    #[error("解析凭据库备份失败（{path}）：为保护原数据未新建空库，请检查备份文件后重试。原因：{source}")]
+    StoreBackupInvalid {
+        path: String,
+        #[source]
+        source: serde_json::Error,
     },
     #[error("备份/隔离 store.json 失败（{path} → {backup}）：为保护原数据已中止。原因：{source}")]
     StoreBackupFailed {
@@ -207,7 +213,7 @@ fn empty_store_template() -> StoreData {
     }
 }
 
-/// 初始化存储（首次运行时创建，损坏时尝试备份恢复）。
+/// 初始化存储（首次运行时创建，主文件缺失或损坏时尝试备份恢复）。
 ///
 /// v5 Must #1：**读取失败绝不落盘空库**。读不出来时返回 Err 并置位
 /// `INIT_READ_FAILED`，本次会话后续所有 `save_store` 都会被拒绝。
@@ -215,9 +221,7 @@ pub fn init_store() -> Result<StoreData, StorageError> {
     let path = get_store_path()?;
     match init_store_from(&path) {
         Ok(mut store) => {
-            // v5 Consider #26：历史 DPAPI 密文只在用户改密 / 切换免密开关时
-            // 被惰性清理，老用户升级后若不触碰这些开关就永久留盘（应用永不
-            // 读取）。冷启动统一清一次并落盘；明文副本用 Zeroizing 清零。
+            // 清除旧版本留下的 DPAPI 密文。当前会话不会读取或持久化主密码。
             let legacy = Zeroizing::new(std::mem::take(&mut store.remembered_master));
             if !legacy.is_empty() {
                 if let Err(e) = save_store(&store) {
@@ -240,9 +244,8 @@ fn init_store_from(path: &Path) -> Result<StoreData, StorageError> {
     match load_store_from(path)? {
         Some(store) => Ok(store),
         None => {
-            // 只有「文件确实不存在」才允许落盘空库：解析失败分支会先把损坏
-            // 文件重命名隔离，读失败分支已在上面 return Err，两者都到不了这里。
-            if path.exists() {
+            // 备份不存在且主文件已确认缺失或被隔离时，才允许新建空库。
+            if path.try_exists()? {
                 return Err(StorageError::Io(std::io::Error::new(
                     std::io::ErrorKind::AlreadyExists,
                     format!("{} 存在且无法解析，拒绝覆盖", path.display()),
@@ -256,19 +259,15 @@ fn init_store_from(path: &Path) -> Result<StoreData, StorageError> {
     }
 }
 
-/// 从 `path` 载入数据。
-/// `Ok(None)` 表示「可以安全新建」（文件不存在，或已把损坏文件隔离）；
-/// `Err` 表示「原文件还在但不该被覆盖」，调用方必须中止而不是继续写空库。
+/// 载入凭据库。主文件缺失或已隔离且没有备份时，返回空值以允许新建。
+/// 主文件无法读取或备份无法恢复时，中止启动读库流程。
 fn load_store_from(path: &Path) -> Result<Option<StoreData>, StorageError> {
-    if !path.exists() {
-        return Ok(None);
-    }
-    // 读取失败（瞬时句柄占用 / 权限波动 / 目录占位）：直接返回 Err。
-    // 不 rename、不写盘 —— 原文件原样保留，重启即可找回。
-    let content = fs::read_to_string(path).map_err(|source| StorageError::StoreReadFailed {
-        path: path.display().to_string(),
-        source,
-    })?;
+    let content = match read_store_file(path)? {
+        Some(content) => content,
+        // Windows 保存先把旧库移到 .bak。替换完成前退出时，
+        // 主文件缺失，备份仍是最后一次成功保存的数据。
+        None => return load_store_backup(path),
+    };
 
     match serde_json::from_str::<StoreData>(&content) {
         Ok(mut store) => {
@@ -290,20 +289,42 @@ fn load_store_from(path: &Path) -> Result<Option<StoreData>, StorageError> {
         source,
     })?;
 
-    // 再从 .bak 恢复；只读不写盘，避免 save_store 把这份好备份删掉。
-    let backup = path.with_extension("json.bak");
-    if let Ok(backup_content) = fs::read_to_string(&backup) {
-        if let Ok(mut store) = serde_json::from_str::<StoreData>(&backup_content) {
-            log::info!("从备份成功恢复 store（本次仅载入内存，未覆盖原文件）");
-            ensure_default_groups(&mut store);
-            return Ok(Some(store));
-        }
+    let recovered = load_store_backup(path)?;
+    if recovered.is_none() {
+        log::warn!(
+            "未找到备份，已将损坏文件隔离为 {}；将新建空库",
+            corrupted.display()
+        );
     }
-    log::warn!(
-        "无法恢复，已将损坏文件隔离为 {}；将新建空库",
-        corrupted.display()
-    );
-    Ok(None)
+    Ok(recovered)
+}
+
+fn read_store_file(path: &Path) -> Result<Option<String>, StorageError> {
+    match fs::read_to_string(path) {
+        Ok(content) => Ok(Some(content)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(StorageError::StoreReadFailed {
+            path: path.display().to_string(),
+            source,
+        }),
+    }
+}
+
+fn load_store_backup(path: &Path) -> Result<Option<StoreData>, StorageError> {
+    let backup = path.with_extension("json.bak");
+    let Some(content) = read_store_file(&backup)? else {
+        return Ok(None);
+    };
+    let mut store = serde_json::from_str::<StoreData>(&content).map_err(|source| {
+        StorageError::StoreBackupInvalid {
+            path: backup.display().to_string(),
+            source,
+        }
+    })?;
+    // 仅载入已提交的备份。下次保存时主文件仍缺失，不会旋转这份备份。
+    ensure_default_groups(&mut store);
+    log::info!("从备份成功恢复 store（仅载入内存）");
+    Ok(Some(store))
 }
 
 /// 带退避重试的 rename（应对 Windows 杀毒/EDR 瞬时文件占用导致的 os error 5/32）
@@ -337,9 +358,12 @@ pub fn save_store(store: &StoreData) -> Result<(), StorageError> {
     if is_write_blocked() {
         return Err(StorageError::WritesBlockedAfterInitFailure);
     }
-    let path = get_store_path()?;
+    write_store_to(&get_store_path()?, store)
+}
+
+fn write_store_to(path: &Path, store: &StoreData) -> Result<(), StorageError> {
     let content = serde_json::to_string_pretty(store)?;
-    write_store_atomic(&path, &content)
+    write_store_atomic(path, &content)
 }
 
 /// 按显式路径原子写入（抽出来供单元测试覆盖备份 / 兜底分支）。
@@ -524,6 +548,15 @@ pub fn change_master_password(
     old_password: &str,
     new_password: &str,
 ) -> Result<(), StorageError> {
+    change_master_password_with_save(store, old_password, new_password, save_store)
+}
+
+fn change_master_password_with_save(
+    store: &mut StoreData,
+    old_password: &str,
+    new_password: &str,
+    save: impl FnOnce(&StoreData) -> Result<(), StorageError>,
+) -> Result<(), StorageError> {
     if !verify_master_password(store, old_password)? {
         return Err(StorageError::WrongMasterPassword);
     }
@@ -549,16 +582,20 @@ pub fn change_master_password(
         }
     }
 
-    // 阶段 2：全部成功后，统一更新 store
+    let new_hash = hash_password(new_password, &store.salt, KDF_VERSION_LATEST)?;
+    // 主密码验证记录、重新加密的凭据和历史记忆记录必须一起保存。
+    let mut updated = store.clone();
     for (idx, new_encrypted) in reencrypted {
-        store.credentials[idx].encrypted_password = new_encrypted;
+        updated.credentials[idx].encrypted_password = new_encrypted;
     }
 
-    store.master_password_hash = hash_password(new_password, &store.salt, KDF_VERSION_LATEST)?;
-    store.key_derivation_version = KDF_VERSION_LATEST;
-    store.encryption_version = 1;
-    store.updated_at = Utc::now();
-    save_store(store)?;
+    updated.master_password_hash = new_hash;
+    updated.remembered_master.clear();
+    updated.key_derivation_version = KDF_VERSION_LATEST;
+    updated.encryption_version = 1;
+    updated.updated_at = Utc::now();
+    save(&updated)?;
+    *store = updated;
     Ok(())
 }
 
@@ -749,6 +786,63 @@ mod tests {
         assert_eq!(d.isolated_count(), 1, "损坏文件应保留一份隔离件");
     }
 
+    #[test]
+    fn missing_store_recovers_committed_backup_and_keeps_it_on_next_save() {
+        let dir = TestDir::new("interrupted-save");
+        let path = dir.store();
+        let mut committed = empty_store_template();
+        committed.settings.batch_login_interval = 7;
+        let committed_json = serde_json::to_string_pretty(&committed).unwrap();
+        fs::write(&path, &committed_json).unwrap();
+        let mut pending = committed;
+        pending.settings.batch_login_interval = 9;
+        let pending_json = serde_json::to_string_pretty(&pending).unwrap();
+        fs::write(dir.tmp(), &pending_json).unwrap();
+        fs::rename(&path, dir.bak()).unwrap();
+
+        let mut loaded = init_store_from(&path).expect("recover last committed store");
+        assert_eq!(loaded.settings.batch_login_interval, 7);
+        assert!(!path.exists());
+        assert_eq!(fs::read_to_string(dir.bak()).unwrap(), committed_json);
+        assert_eq!(fs::read_to_string(dir.tmp()).unwrap(), pending_json);
+
+        loaded.settings.batch_login_interval = 8;
+        write_store_to(&path, &loaded).unwrap();
+        let reopened = init_store_from(&path).unwrap();
+        assert_eq!(reopened.settings.batch_login_interval, 8);
+        assert_eq!(fs::read_to_string(dir.bak()).unwrap(), committed_json);
+    }
+
+    #[test]
+    fn missing_store_with_invalid_backup_does_not_create_empty_store() {
+        let dir = TestDir::new("invalid-backup");
+        let path = dir.store();
+        fs::write(dir.bak(), "invalid json").unwrap();
+
+        assert!(matches!(
+            init_store_from(&path),
+            Err(StorageError::StoreBackupInvalid { .. })
+        ));
+        assert!(!path.exists());
+        assert_eq!(fs::read_to_string(dir.bak()).unwrap(), "invalid json");
+        assert!(!dir.tmp().exists());
+    }
+
+    #[test]
+    fn missing_store_with_unreadable_backup_does_not_create_empty_store() {
+        let dir = TestDir::new("unreadable-backup");
+        let path = dir.store();
+        fs::create_dir(dir.bak()).unwrap();
+
+        assert!(matches!(
+            init_store_from(&path),
+            Err(StorageError::StoreReadFailed { .. })
+        ));
+        assert!(!path.exists());
+        assert!(dir.bak().is_dir());
+        assert!(!dir.tmp().exists());
+    }
+
     /// 无备份可恢复时，先隔离损坏文件再新建空库（旧行为会直接覆盖）。
     #[test]
     fn corrupt_store_without_bak_is_isolated_before_new_store_created() {
@@ -774,6 +868,62 @@ mod tests {
         assert!(p.exists());
         let raw = fs::read_to_string(&p).expect("read store");
         serde_json::from_str::<StoreData>(&raw).expect("valid json");
+    }
+
+    #[test]
+    fn master_password_change_survives_reload_and_preserves_credentials() {
+        let old = "offline-before";
+        let new = "offline-after";
+        let fixture_secret = "offline-fixture";
+        let dir = TestDir::new("change-password");
+        let path = dir.store();
+        let mut store = empty_store_template();
+        store.key_derivation_version = KDF_VERSION_LATEST;
+        store.encryption_version = 1;
+        store.master_password_hash = hash_password(old, &store.salt, KDF_VERSION_LATEST).unwrap();
+        store.remembered_master = "legacy-fixture".into();
+        let encrypted = encrypt_credential_password(&store, old, fixture_secret).unwrap();
+        store.credentials.push(crate::models::Credential {
+            id: "offline-connection".into(),
+            client: "030".into(),
+            encrypted_password: encrypted,
+            ..Default::default()
+        });
+        write_store_to(&path, &store).unwrap();
+        let before = fs::read_to_string(&path).unwrap();
+
+        let wrong_password = change_master_password_with_save(&mut store, "incorrect", new, |_| {
+            panic!("an incorrect current password must never reach storage")
+        });
+        assert!(matches!(wrong_password, Err(StorageError::WrongMasterPassword)));
+
+        // Block the temporary file before the original store can be replaced.
+        fs::create_dir(dir.tmp()).unwrap();
+        assert!(change_master_password_with_save(&mut store, old, new, |updated| {
+            write_store_to(&path, updated)
+        })
+        .is_err());
+        assert!(fs::read_to_string(&path).unwrap() == before);
+        assert!(serde_json::to_string_pretty(&store).unwrap() == before);
+        fs::remove_dir(dir.tmp()).unwrap();
+
+        change_master_password_with_save(&mut store, old, new, |updated| {
+            write_store_to(&path, updated)
+        })
+        .unwrap();
+        drop(store);
+
+        let reloaded = init_store_from(&path).unwrap();
+        assert!(verify_master_password(&reloaded, new).unwrap());
+        assert!(!verify_master_password(&reloaded, old).unwrap());
+        assert!(reloaded.remembered_master.is_empty());
+        assert_eq!(reloaded.credentials.len(), 1);
+        let cred = &reloaded.credentials[0];
+        assert_eq!(cred.id, "offline-connection");
+        assert_eq!(cred.client, "030");
+        assert!(decrypt_credential_password(&reloaded, new, &cred.encrypted_password).unwrap() == fixture_secret);
+        #[cfg(windows)]
+        assert!(fs::read_to_string(dir.bak()).unwrap() == before);
     }
 
     /// v5 Should #9：备份动作失败时立即返回 Err，原文件与 tmp 都还在。

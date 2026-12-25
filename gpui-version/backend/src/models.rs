@@ -193,22 +193,17 @@ pub enum ViewMode {
 pub struct AppSettings {
     pub auto_start: bool,
     pub minimize_to_tray: bool,
+    /// 保留供旧版本读取，当前版本关窗始终保留会话。
     pub close_to_tray: bool,
     pub default_language: String,
     pub sap_logon_path: Option<String>,
     pub theme: String,
-    /// 免密模式（仅本次运行内有效；重启后仍需输入主密码，主密码不落盘）
-    #[serde(default)]
-    pub password_free: bool,
     /// 批量登录间隔（秒）
     #[serde(default = "default_batch_interval")]
     pub batch_login_interval: u32,
     /// 窗口置顶
     #[serde(default)]
     pub always_on_top: bool,
-    /// 自动锁定时间（分钟），0 表示不自动锁定
-    #[serde(default = "default_auto_lock")]
-    pub auto_lock_minutes: u32,
     /// 界面字体（空表示使用系统默认字体栈）
     #[serde(default)]
     pub font_family: String,
@@ -246,9 +241,6 @@ pub struct AppSettings {
 fn default_batch_interval() -> u32 {
     2
 }
-fn default_auto_lock() -> u32 {
-    3
-}
 fn default_true() -> bool {
     true
 }
@@ -271,10 +263,8 @@ impl Default for AppSettings {
             default_language: "ZH".to_string(),
             sap_logon_path: None,
             theme: "light".to_string(),
-            password_free: false,
             batch_login_interval: 2,
             always_on_top: false,
-            auto_lock_minutes: 3,
             font_family: "'Microsoft YaHei', '微软雅黑'".to_string(),
             ui_language: "zh".to_string(),
             group_by_environment: true,
@@ -341,7 +331,7 @@ pub struct StoreData {
     #[serde(default)]
     pub encryption_version: u32,
     /// 历史遗留字段：旧版本曾写入 DPAPI 加密的主密码，但应用从未读取。
-    /// 现在开启免密会顺带清空该字段；保留字段仅为兼容旧 store.json。
+    /// 启动时清除该字段，保留字段是为了兼容旧 store.json。
     #[serde(default)]
     pub remembered_master: String,
 }
@@ -356,5 +346,26 @@ impl std::fmt::Debug for StoreData {
             .field("master_password_hash", &"<redacted>")
             .field("remembered_master", &"<redacted>")
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AppSettings;
+
+    #[test]
+    fn legacy_unlock_settings_are_ignored() {
+        let mut json = serde_json::to_value(AppSettings::default()).unwrap();
+        json["auto_lock_minutes"] = serde_json::json!(3);
+        json["password_free"] = serde_json::json!(true);
+        json["close_to_tray"] = serde_json::json!(false);
+        json["ui_language"] = serde_json::json!("en");
+
+        let settings: AppSettings = serde_json::from_value(json).unwrap();
+        assert_eq!(settings.ui_language, "en");
+        assert!(!settings.close_to_tray);
+        let saved = serde_json::to_value(settings).unwrap();
+        assert!(saved.get("auto_lock_minutes").is_none());
+        assert!(saved.get("password_free").is_none());
     }
 }

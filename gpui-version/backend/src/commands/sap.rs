@@ -2,8 +2,10 @@ use crate::commands::{CmdResult, CommandError};
 use crate::models::{Credential, SapConnection, StoreData};
 use crate::sap_automation::{self, SapLoginParams};
 use crate::sap_parser;
+use crate::sap_scripting::{RunLog, ScriptError, ScriptSessions, SessionIdentity};
 use crate::storage;
 use chrono::Utc;
+use std::path::Path;
 use std::sync::Mutex;
 use uuid::Uuid;
 
@@ -35,7 +37,7 @@ fn login_core(
 ) -> CmdResult<()> {
     // 阶段1：持锁取数据并解密后立即释放——SAP 自动化耗时可达秒级~分钟级，
     // 全程持锁会阻塞所有其他命令（与 batch_login 同姿势）
-    let params = {
+    let (params, attached_script) = {
         let s = store.lock().map_err(poisoned)?;
 
         let cred = s
@@ -55,7 +57,7 @@ fn login_core(
                 .map_err(CommandError::from)?
         };
 
-        SapLoginParams {
+        let params = SapLoginParams {
             connection_id: cred.connection_id.clone(),
             explicit_route: cred.config_id.is_some(),
             client: cred.client.clone(),
@@ -79,65 +81,22 @@ fn login_core(
             post_login_action_type: cred.post_login_action_type.clone(),
             custom_sap_path: s.settings.sap_logon_path.clone(),
             bound_sap_gui_path: cred.sap_gui_path.clone(),
-        }
-    };
-
-    // 读取挂载脚本路径 + 凭据显示名（持锁，随后立即释放，避免阻塞登录自动化）
-    let (attached_script, attached_cred_label) = if run_attached_script {
-        let s = store.lock().map_err(poisoned)?;
-        let cred = s.credentials.iter().find(|c| c.id == credential_id);
-        let label = cred
-            .map(|c| {
-                c.display_name
+        };
+        let attached_script = run_attached_script
+            .then(|| {
+                cred.script_path
                     .clone()
-                    .filter(|n| !n.is_empty())
-                    .unwrap_or_else(|| c.connection_id.clone())
+                    .map(|path| (path, credential_label(cred)))
             })
-            .unwrap_or_default();
-        (cred.and_then(|c| c.script_path.clone()), label)
-    } else {
-        (None, String::new())
+            .flatten();
+        (params, attached_script)
     };
 
-    // 阶段2：不加锁执行 SAP 登录自动化
-    sap_automation::login_to_sap(&params).map_err(|e| CommandError::External(e.to_string()))?;
-
-    // 登录后：异步执行挂载脚本（尽力而为，失败仅记日志，不阻塞也不失败登录）
-    if let Some(script_path) = attached_script {
-        let script_name = std::path::Path::new(&script_path)
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        std::thread::spawn(move || {
-            // 执行日志：逐动作落 <exe_dir>/data/logs/script-YYYYMMDD.log
-            let log = crate::sap_scripting::RunLog::begin(
-                "登录挂载",
-                &attached_cred_label,
-                &script_name,
-                &script_path,
-            );
-            log.note("附着 SAP GUI 首会话 attach(0,0)（登录挂载固定行为）");
-            // 先等界面加载完成（默认 3 秒，可由脚本 default_delay_ms 控制）
-            std::thread::sleep(std::time::Duration::from_secs(3));
-            let result = crate::sap_scripting::run_script_file(
-                std::path::Path::new(&script_path),
-                Some(&log),
-            );
-            log.finish(&result);
-            match result {
-                Ok(()) => log::info!("登录后脚本执行成功: {}", script_path),
-                Err(e) => log::error!("登录后脚本执行失败 ({}): {}", script_path, e),
-            }
-        });
-    }
+    // 阶段2：不加锁发起 SAP 登录。
+    launch_login(params, attached_script)?;
 
     // 阶段3：重新加锁，自增登录次数并更新最后登录时间。
-    // 记账属尽力而为：SAP 会话已真实打开，落盘失败不应把已成功的登录
-    // 报成错误（否则用户重试会开出重复会话）；内存优先提交，落盘失败
-    // 留日志（与 batch_login 的 apply_success_accounting 同一哲学）
-    // v5 Should #13：SAP 会话已真实打开，毒锁时不得用 ? 把成功登录报成
-    // 错误（用户重试会开出重复会话）。与 batch_login 的
-    // apply_success_accounting 同一哲学：记账尽力而为，不计账也不报失败。
+    // 启动请求已经发出，记账失败只写日志，以免用户重试时重复启动。
     let mut guard = match store.lock() {
         Ok(g) => g,
         Err(e) => {
@@ -174,148 +133,123 @@ pub fn login_to_sap_no_script(
     login_core(store, master_password, credential_id, false)
 }
 
+fn credential_label(cred: &Credential) -> String {
+    cred.display_name
+        .clone()
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| cred.connection_id.clone())
+}
+
+fn script_name(path: &Path) -> String {
+    path.file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn script_error(error: ScriptError) -> CommandError {
+    CommandError::External(error.to_string())
+}
+
+fn launch_login(
+    params: SapLoginParams,
+    attached_script: Option<(String, String)>,
+) -> CmdResult<()> {
+    let Some((script_path, label)) = attached_script else {
+        return sap_automation::login_to_sap(&params)
+            .map_err(|e| CommandError::External(e.to_string()));
+    };
+
+    // The baseline and polling must share one COM apartment. Return the launch
+    // result to the caller as soon as sapshcut starts and poll on this worker.
+    let (attempted, result) = std::sync::mpsc::channel();
+    std::thread::Builder::new().spawn(move || {
+        let path = Path::new(&script_path);
+        let log = RunLog::begin("登录挂载", &label, &script_name(path), &script_path);
+        let target = SessionIdentity {
+            system: params.system_id.clone(),
+            client: params.client.clone(),
+            user: params.username.clone(),
+        };
+        let sessions = target.validate().and_then(|()| ScriptSessions::capture());
+        let attempt = sap_automation::login_to_sap(&params);
+        drop(params);
+        if let Err(e) = attempt {
+            let msg = e.to_string();
+            let _ = attempted.send(Err(CommandError::External(msg.clone())));
+            log.finish(&Err(ScriptError::Com(msg)));
+            return;
+        }
+        let _ = attempted.send(Ok(()));
+        let result = sessions.and_then(|sessions| sessions.run_after_login(&target, path, &log));
+        log.finish(&result);
+        if let Err(e) = result {
+            log::warn!("登录挂载脚本执行失败（{script_path}）：{e}");
+        }
+    })?;
+    result.recv().map_err(|_| {
+        CommandError::External("SAP 启动结果未知，请先检查 SAP 窗口再决定是否重试".into())
+    })?
+}
+
 /// 脚本库「执行」结果：是否复用了已登录会话（UI 据此提示）。
 #[derive(Debug)]
 pub struct ScriptRunResult {
     pub used_existing_session: bool,
 }
 
-/// 凭据与会话是否匹配：system / client 已知字段须一致，
-/// 两者都拿不到匹配依据则视为不匹配（避免乱附着到无关会话）。
-fn session_matches(system_id: &str, client: &str, s: &crate::sap_scripting::SessionRef) -> bool {
-    let sys_known = !system_id.is_empty() && !s.system.is_empty();
-    let cli_known = !client.is_empty() && !s.client.is_empty();
-    if !sys_known && !cli_known {
-        return false;
-    }
-    let sys_ok = !sys_known || system_id.eq_ignore_ascii_case(&s.system);
-    let cli_ok = !cli_known || client.trim().eq_ignore_ascii_case(s.client.trim());
-    sys_ok && cli_ok
-}
-
-/// 脚本库会话感知执行：
-/// 1) 已有匹配 (system_id+client) 的登录会话 → 直接在该会话执行；
-/// 2) 未检测到 → 自动登录（不执行挂载脚本）→ 轮询等新会话出现 → 定向执行；
-/// 3) 轮询超时兜底：附着首会话执行（与旧行为一致）。
+/// Reuse a unique exact match, or log in and wait for a new authenticated session.
 pub fn run_script_for_credential(
     store: &Mutex<StoreData>,
     master_password: &str,
     credential_id: String,
     script_path: String,
 ) -> CmdResult<ScriptRunResult> {
-    let (system_id, client, cred_label) = {
+    let (target, label) = {
         let s = store.lock().map_err(poisoned)?;
         let cred = s
             .credentials
             .iter()
-            .find(|c| c.id == credential_id)
+            .find(|cred| cred.id == credential_id)
             .ok_or_else(|| CommandError::NotFound {
                 entity: "凭据",
                 id: credential_id.clone(),
             })?;
-        let label = cred
-            .display_name
-            .clone()
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| cred.connection_id.clone());
-        (cred.system_id.clone(), cred.client.clone(), label)
+        let target = SessionIdentity {
+            system: cred.system_id.clone(),
+            client: cred.client.clone(),
+            user: cred.username.clone(),
+        };
+        (target, credential_label(cred))
     };
-    let script_name = std::path::Path::new(&script_path)
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    // 执行日志：逐动作落 <exe_dir>/data/logs/script-YYYYMMDD.log
-    let log =
-        crate::sap_scripting::RunLog::begin("脚本库执行", &cred_label, &script_name, &script_path);
-
-    // 1) 已登录 → 复用会话。
-    // v5 Consider #20：COM 枚举失败不等于「无会话」。旧代码 `if let Ok(..)`
-    // 无 else、连日志都没有，随后自动重新登录，用户明明已有会话却可能开出
-    // 重复会话且排障看不到原因。现在写入 RunLog 并返回带原因的 Err，由 UI
-    // 明确告知，让用户决定是否重试。
-    let sessions = match crate::sap_scripting::list_open_sessions() {
-        Ok(s) => s,
-        Err(e) => {
-            let msg = format!(
-                "枚举 SAP GUI 已登录会话失败（COM）：{e}；无法判断是否已有会话，已中止以免开出重复会话"
-            );
-            log::warn!("{msg}");
-            log.note(&msg);
-            log.finish(&Err(crate::sap_scripting::ScriptError::Com(msg.clone())));
-            return Err(CommandError::External(msg));
+    target.validate().map_err(script_error)?;
+    let path = Path::new(&script_path);
+    let log = RunLog::begin("脚本库执行", &label, &script_name(path), &script_path);
+    let result = (|| {
+        let sessions = ScriptSessions::capture().map_err(script_error)?;
+        if sessions
+            .run_existing(&target, path, &log)
+            .map_err(script_error)?
+        {
+            return Ok(ScriptRunResult {
+                used_existing_session: true,
+            });
         }
-    };
-    if let Some((c, s)) = sessions
-        .iter()
-        .find(|x| session_matches(&system_id, &client, x))
-        .map(|x| (x.connection, x.session))
-    {
-        log.note(&format!(
-            "复用已登录会话 connection#{c} session#{s}（按 system/client 匹配）"
-        ));
-        let result = crate::sap_scripting::run_script_file_in_session(
-            std::path::Path::new(&script_path),
-            c,
-            s,
-            Some(&log),
-        );
-        log.finish(&result);
-        result.map_err(|e| CommandError::External(e.to_string()))?;
-        return Ok(ScriptRunResult {
-            used_existing_session: true,
-        });
-    }
-
-    // 2) 未检测到 → 登录后轮询匹配会话（GUI 启动需数秒）
-    log.note("未检测到匹配会话，自动登录（不跑挂载脚本）…");
-    if let Err(e) = login_to_sap_no_script(store, master_password, credential_id) {
-        log.finish(&Err(crate::sap_scripting::ScriptError::Com(e.to_string())));
-        return Err(e);
-    }
-    let mut target: Option<(usize, usize)> = None;
-    for _ in 0..60 {
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        if let Ok(sessions) = crate::sap_scripting::list_open_sessions() {
-            if let Some(f) = sessions
-                .iter()
-                .find(|x| session_matches(&system_id, &client, x))
-                .map(|x| (x.connection, x.session))
-            {
-                log.note(&format!(
-                    "自动登录完成，检测到新会话 connection#{} session#{}",
-                    f.0, f.1
-                ));
-                target = Some(f);
-                break;
-            }
-        }
-    }
-
-    // 3) 执行：定向会话优先，超时兜底首会话
-    match target {
-        Some((c, s)) => {
-            let result = crate::sap_scripting::run_script_file_in_session(
-                std::path::Path::new(&script_path),
-                c,
-                s,
-                Some(&log),
-            );
-            log.finish(&result);
-            result.map_err(|e| CommandError::External(e.to_string()))?;
-        }
-        None => {
-            log.note("轮询超时（30s），兜底附着首会话 attach(0,0)");
-            let result = crate::sap_scripting::run_script_file(
-                std::path::Path::new(&script_path),
-                Some(&log),
-            );
-            log.finish(&result);
-            result.map_err(|e| CommandError::External(e.to_string()))?;
-        }
-    }
-    Ok(ScriptRunResult {
-        used_existing_session: false,
-    })
+        log.note("未找到匹配会话，发起登录并等待新的已登录会话");
+        login_to_sap_no_script(store, master_password, credential_id)?;
+        sessions
+            .run_after_login(&target, path, &log)
+            .map_err(script_error)?;
+        Ok(ScriptRunResult {
+            used_existing_session: false,
+        })
+    })();
+    log.finish(
+        &result
+            .as_ref()
+            .map(|_| ())
+            .map_err(|e: &CommandError| ScriptError::Com(e.to_string())),
+    );
+    result
 }
 
 pub fn get_sap_connections() -> CmdResult<Vec<SapConnection>> {

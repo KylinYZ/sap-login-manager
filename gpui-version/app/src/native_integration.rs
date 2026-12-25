@@ -3,7 +3,7 @@
 //! - 托盘图标：左键/「显示主窗口」激活窗口；「退出」结束进程
 //! - 全局热键 Ctrl+Shift+S：任意界面唤起窗口并打开命令面板（Raycast 式入口）
 //! - 事件桥接：tray-icon / global-hotkey 均通过 channel 投递事件，
-//!   这里用 150ms 轮询泵回 GPUI 主循环（与自动锁定同一 spawn_in + update_in 模式）
+//!   这里用 150ms 轮询泵回 GPUI 主循环。
 //!
 //! 托盘使用内嵌应用图标，运行时从数据目录加载。
 
@@ -20,6 +20,7 @@ use tray_icon::{
 };
 
 use gpui_kit::*;
+use gpui_kit::component::WindowExt as _;
 
 use crate::state::AppState;
 use crate::ui::i18n::t;
@@ -164,8 +165,8 @@ pub fn hide_main_window(window: &Window) {
 /// 先 SW_RESTORE 还原到正常尺寸（下次唤回不是最小化态），再 SW_HIDE 到托盘。
 /// 已在托盘隐藏态（不可见）则跳过，保证幂等
 pub fn poll_minimize_to_tray(window: &Window, cx: &App) {
-    let enabled = AppState::global(cx).store.lock().settings.minimize_to_tray;
-    if !enabled {
+    let state = AppState::global(cx);
+    if state.native.is_none() || !state.store.lock().settings.minimize_to_tray {
         return;
     }
     let Some(hwnd) = main_hwnd(window) else {
@@ -188,16 +189,15 @@ pub fn poll_minimize_to_tray(window: &Window, cx: &App) {
 
 /// 启动事件轮询泵（150ms）：托盘点击 / 菜单命令 / 全局热键 → GPUI 主循环
 ///
-/// 与自动锁定同一模式：挂在 SapApp 实体上，窗口关闭后 update_in 失败即退出循环
+/// 轮询任务关联主窗口，窗口销毁时停止。
 pub fn start_event_pump(window: &mut Window, cx: &mut Context<SapApp>) {
-    cx.spawn_in(window, async move |this, window| loop {
+    cx.spawn_in(window, async move |_, window| loop {
         window
             .background_executor()
             .timer(Duration::from_millis(150))
             .await;
-        let result = this.update_in(window, |_, window, cx| {
-            poll_events(window, cx);
-        });
+        // 托盘退出会读 SapApp，直接更新窗口，避免在 SapApp 更新期间重入。
+        let result = window.update(poll_events);
         if result.is_err() {
             break;
         }
@@ -225,7 +225,7 @@ fn poll_events(window: &mut Window, cx: &mut App) {
     for event in GlobalHotKeyEvent::receiver().try_iter() {
         if event.state == HotKeyState::Pressed {
             show_main_window(window);
-            if let Some(page) = main_page(cx) {
+            if let Some(page) = main_page(cx).filter(|_| !window.has_active_dialog(cx)) {
                 crate::ui::command_palette::open_command_palette_dialog(
                     page.downgrade(),
                     window,

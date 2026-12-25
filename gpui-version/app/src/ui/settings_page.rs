@@ -2,7 +2,6 @@
 //!
 //! 对应 Tauri 版 SettingsModal.tsx：
 //! - 修改即时保存（与 Tauri 版一致）
-//! - 免密模式：开启需验证主密码，仅本次运行内有效（不落盘）；关闭即清除历史遗留记忆
 //! - 修改主密码：旧密码验证 + 新密码确认（所有凭据重新加密）
 
 use super::i18n::{t, tf};
@@ -18,7 +17,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use sap_backend::commands::{auth, settings as settings_cmd};
+use sap_backend::commands::{auth, settings as settings_cmd, CommandError};
 use sap_backend::models::AppSettings;
 
 use crate::state::{self, AppState};
@@ -248,109 +247,6 @@ impl SettingsPage {
     fn settings(&self, cx: &App) -> AppSettings {
         AppState::global(cx).store.lock().settings.clone()
     }
-
-    /// 免密模式切换
-    fn toggle_password_free(&mut self, enable: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let store = AppState::global(cx).store.clone();
-        if enable {
-            // 开启：弹窗验证主密码，仅本次运行内锁定免输入（不落盘，不用 DPAPI）
-            let pw_state = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .masked(true)
-                    .placeholder(t("输入主密码以验证"))
-            });
-            let pw_for_click = pw_state.clone();
-
-            window.open_dialog(cx, move |dialog, _, _| {
-                // content / on_click 均为 Fn 闭包，创建前先 clone 捕获变量
-                let pw_state = pw_state.clone();
-                let pw_for_click = pw_for_click.clone();
-                let store = store.clone();
-                dialog
-                    .title(t("开启免密模式"))
-                    .min_w(px(340.))
-                    .content(move |content, _, _| {
-                        let pw_for_click = pw_for_click.clone();
-                        let store = store.clone();
-                        content.child(
-                            v_flex()
-                                .gap_3()
-                                .pb_2()
-                                .child(
-                                    div()
-                                        .text_size(px(super::tokens::TS_BASE))
-                                        .child(t("验证主密码后，本次运行内锁定无需再次输入；重启后仍需输入主密码。")),
-                                )
-                                .child(Input::new(&pw_state))
-                                .child(
-                                    Button::new("enable-pw-free-confirm")
-                                        .primary()
-                                        .label(t("验证并开启"))
-                                        .w_full()
-                                        .on_click(move |_, window, cx| {
-                                            // v4 Should #15：面板主密码副本受 Zeroizing 保护
-                                            let pw = zeroize::Zeroizing::new(
-                                                pw_for_click.read(cx).value().to_string(),
-                                            );
-                                            pw_for_click.update(cx, |s, cx| {
-                                                s.set_value(String::new(), window, cx)
-                                            });
-                                            if pw.is_empty() {
-                                                window.push_notification(t("请输入主密码"), cx);
-                                                return;
-                                            }
-                                            match auth::remember_master_password(
-                                                &store, &pw,
-                                            ) {
-                                                Ok(()) => {
-                                                    // v4 Should #7：只读快照，不预改 guard，
-                                                    // 否则 save_settings 捕获的 old 已是新值，回滚失效
-                                                    let mut settings = {
-                                                        let s = store.lock();
-                                                        s.settings.clone()
-                                                    };
-                                                    settings.password_free = true;
-                                                    if let Err(e) = settings_cmd::save_settings(
-                                                        &store, settings,
-                                                    ) {
-                                                        window.push_notification(
-                                                            tf("设置保存失败：{e}", &[&e.to_string()]),
-                                                            cx,
-                                                        );
-                                                        return;
-                                                    }
-                                                    // 保存成功后关闭弹窗，刷新设置页并提示结果。
-                                                    window.close_dialog(cx);
-                                                    window.refresh();
-                                                    window.push_notification(
-                                                        t("已开启免密模式"),
-                                                        cx,
-                                                    );
-                                                }
-                                                Err(e) => {
-                                                    window.push_notification(
-                                                        tf("开启失败：{e}", &[&e.to_string()]),
-                                                        cx,
-                                                    );
-                                                }
-                                            }
-                                        }),
-                                ),
-                        )
-                    })
-            });
-        } else {
-            // 关闭：清除历史遗留的 DPAPI 记忆 + 保存设置。清除失败如实报告，不能假成功
-            if let Err(e) = auth::clear_remembered_password(&store) {
-                window.push_notification(tf("清除记忆密码失败：{e}", &[&e.to_string()]), cx);
-                return;
-            }
-            // v5 Should #4：保存失败时不能再推「已关闭免密模式」造成矛盾 toast
-            if self.save_setting(window, cx, |s| s.password_free = false) {
-                window.push_notification(t("已关闭免密模式"), cx);
-            }
-        }
-    }
 }
 
 impl Render for SettingsPage {
@@ -370,26 +266,7 @@ impl Render for SettingsPage {
             ("system".to_string(), t("跟随系统").to_string()),
         ];
 
-        // 自动锁定 / 剪贴板 / 批量间隔（数值选项；变量按实际单位命名）
-        let lock_minute_options: [(u32, &str); 6] = [
-            (0, t("不锁定")),
-            (1, t("1 分钟")),
-            (3, t("3 分钟")),
-            (5, t("5 分钟")),
-            (10, t("10 分钟")),
-            (30, t("30 分钟")),
-        ];
-        let lock_current = lock_minute_options
-            .iter()
-            .find(|(v, _)| *v == settings.auto_lock_minutes)
-            .map(|(_, l)| l.to_string())
-            // 历史值不在选项表时显示真实值（显示默认值会让标签与事实不符且无勾选提示）
-            .unwrap_or_else(|| format!("{} {}", settings.auto_lock_minutes, t("分钟")));
-        let lock_options: Vec<(String, String)> = lock_minute_options
-            .iter()
-            .map(|(v, l)| (v.to_string(), l.to_string()))
-            .collect();
-
+        // 剪贴板 / 批量间隔（数值选项；变量按实际单位命名）
         let clip_secs: [(u32, &str); 5] = [
             (0, t("不清空")),
             (10, t("10 秒")),
@@ -572,31 +449,6 @@ impl Render for SettingsPage {
             .child(
                 card(
                     vec![
-                        toggle_row(
-                            "set-password-free",
-                            t("免密模式"),
-                            Some(t("验证后本次运行内锁定免输入（重启后仍需输入主密码）")),
-                            settings.password_free,
-                            cx,
-                            |this, window, cx| {
-                                let enable = !this.settings(cx).password_free;
-                                this.toggle_password_free(enable, window, cx);
-                                cx.notify();
-                            },
-                        ),
-                        choice_row(
-                            "set-lock",
-                            t("自动锁定"),
-                            Some(t("无操作指定时间后自动锁定应用")),
-                            settings.auto_lock_minutes.to_string(),
-                            lock_current,
-                            lock_options,
-                            cx,
-                            |this, v, window, cx| {
-                                let v = v.parse().unwrap_or(3);
-                                this.save_setting(window, cx, |s| s.auto_lock_minutes = v);
-                            },
-                        ),
                         choice_row(
                             "set-clip",
                             t("剪贴板自动清空"),
@@ -756,18 +608,6 @@ impl Render for SettingsPage {
                             this.save_setting(window, cx, |s| s.minimize_to_tray = enable);
                             cx.notify();
                         },
-                    ),
-                    toggle_row(
-                        "set-close-to-tray",
-                        t("关闭窗口时最小化到托盘"),
-                        Some(t("点关闭按钮不退出，从托盘菜单退出可彻底关闭")),
-                        settings.close_to_tray,
-                        cx,
-                        |this, window, cx| {
-                            let enable = !this.settings(cx).close_to_tray;
-                            this.save_setting(window, cx, |s| s.close_to_tray = enable);
-                            cx.notify();
-                        },
                     )],
                     cx,
                 ),
@@ -776,25 +616,16 @@ impl Render for SettingsPage {
     }
 }
 
-/// 修改主密码表单（作为弹窗内容的独立视图）：
-/// 校验错误显示在对应输入框下方的红字，而不是顶部飘通知
+/// 修改主密码表单。回车和确认按钮共用同一提交入口。
 struct ChangePasswordForm {
     old: Entity<InputState>,
     new: Entity<InputState>,
     confirm: Entity<InputState>,
-    error_old: Option<String>,
-    error_new: Option<String>,
-    error_confirm: Option<String>,
+    saved: bool,
 }
 
-/// 单个密码输入行：输入框 + 可选红字错误（错误时输入框下方，无错误时占位为空）
-fn pw_field(
-    label: &str,
-    state: &Entity<InputState>,
-    error: &Option<String>,
-    cx: &App,
-) -> impl IntoElement {
-    let mut col = v_flex()
+fn pw_field(label: &str, state: &Entity<InputState>, cx: &App) -> impl IntoElement {
+    v_flex()
         .gap_1()
         .child(
             div()
@@ -802,53 +633,39 @@ fn pw_field(
                 .text_color(super::tokens::text_secondary(cx))
                 .child(label.to_string()),
         )
-        .child(Input::new(state).mask_toggle());
-    if let Some(msg) = error {
-        col = col.child(
-            div()
-                .text_size(px(super::tokens::TS_XS))
-                .text_color(cx.theme().danger)
-                .child(msg.clone()),
-        );
-    }
-    col
+        .child(Input::new(state).mask_toggle())
 }
 
 impl ChangePasswordForm {
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saved {
+            return;
+        }
         // v4 Should #15：改密表单的三份明文也不得裸留在堆上
         let old = zeroize::Zeroizing::new(self.old.read(cx).value().to_string());
         let new = zeroize::Zeroizing::new(self.new.read(cx).value().to_string());
         let confirm = zeroize::Zeroizing::new(self.confirm.read(cx).value().to_string());
 
-        self.error_old = None;
-        self.error_new = None;
-        self.error_confirm = None;
-
-        if old.is_empty() {
-            self.error_old = Some(t("请输入当前主密码").into());
-            cx.notify();
-            return;
-        }
-        if new.is_empty() {
-            self.error_new = Some(t("请输入新主密码").into());
-            cx.notify();
-            return;
-        }
-        if new.chars().count() < 6 {
-            self.error_new = Some(t("新主密码至少 6 位").into());
-            cx.notify();
-            return;
-        }
-        if new.as_str() != confirm.as_str() {
-            self.error_confirm = Some(t("两次输入的新密码不一致").into());
-            cx.notify();
+        let validation_error = if old.is_empty() {
+            Some(t("请输入当前主密码"))
+        } else if new.is_empty() {
+            Some(t("请输入新主密码"))
+        } else if new.chars().count() < 6 {
+            Some(t("新主密码至少 6 位"))
+        } else if new.as_str() != confirm.as_str() {
+            Some(t("两次输入的新密码不一致"))
+        } else {
+            None
+        };
+        if let Some(message) = validation_error {
+            Self::show_error(window, cx, message.into(), t("请核对输入后重试。"));
             return;
         }
 
         let store = AppState::global(cx).store.clone();
         match auth::change_master_password(&store, old.as_str(), new.as_str()) {
             Ok(()) => {
+                self.saved = true;
                 // 成功后清空三份明文输入缓冲（失败时保留供用户修改）
                 self.old
                     .update(cx, |s, cx| s.set_value(String::new(), window, cx));
@@ -856,27 +673,38 @@ impl ChangePasswordForm {
                     .update(cx, |s, cx| s.set_value(String::new(), window, cx));
                 self.confirm
                     .update(cx, |s, cx| s.set_value(String::new(), window, cx));
-                window.close_dialog(cx);
-                window.push_notification(t("主密码已修改，请重新解锁"), cx);
-                // v5 Should #2：会话仍持旧主密码，继续停留会让此后所有新增/编辑
-                // 凭据被 ensure_master_password 拦成 BadMasterPassword。统一强制
-                // 重新解锁，一次刷新全部 MasterSecret 副本。
-                if let Some(app) = AppState::global(cx)
-                    .weak_app
-                    .clone()
-                    .and_then(|weak| weak.upgrade())
-                {
-                    app.update(cx, |app, cx| {
-                        app.relock_after_password_change(window, cx);
-                    });
-                }
+                // 离开表单实体的更新后再关闭弹窗并重建解锁页。
+                window.defer(cx, |window, cx| {
+                    window.close_dialog(cx);
+                    if let Some(app) = AppState::global(cx)
+                        .weak_app
+                        .as_ref()
+                        .and_then(WeakEntity::upgrade)
+                    {
+                        app.update(cx, |app, cx| {
+                            app.relock_after_password_change(window, cx);
+                        });
+                    }
+                    window.push_notification(t("主密码已修改，请重新解锁"), cx);
+                });
             }
-            Err(e) => {
-                // 旧密码错误等后端校验失败 → 标到旧密码框下方
-                self.error_old = Some(e.to_string());
-                cx.notify();
-            }
+            Err(CommandError::BadMasterPassword) => Self::show_error(
+                window,
+                cx,
+                t("主密码错误").into(),
+                t("请核对输入后重试。"),
+            ),
+            Err(e) => Self::show_error(
+                window,
+                cx,
+                e.to_string(),
+                t("请根据提示排除问题后重试。"),
+            ),
         }
+    }
+
+    fn show_error(window: &mut Window, cx: &mut App, message: String, next_step: &'static str) {
+        super::show_operation_error(window, cx, t("修改主密码失败"), message, next_step);
     }
 }
 
@@ -886,22 +714,14 @@ impl Render for ChangePasswordForm {
         let old = self.old.clone();
         let new = self.new.clone();
         let confirm = self.confirm.clone();
-        let error_old = self.error_old.clone();
-        let error_new = self.error_new.clone();
-        let error_confirm = self.error_confirm.clone();
 
         v_flex()
             .gap_3()
             .pb_2()
             .w_full()
-            .child(pw_field(t("当前主密码"), &old, &error_old, cx))
-            .child(pw_field(t("新主密码（至少 6 位）"), &new, &error_new, cx))
-            .child(pw_field(
-                t("再次输入新主密码"),
-                &confirm,
-                &error_confirm,
-                cx,
-            ))
+            .child(pw_field(t("当前主密码"), &old, cx))
+            .child(pw_field(t("新主密码（至少 6 位）"), &new, cx))
+            .child(pw_field(t("再次输入新主密码"), &confirm, cx))
             .child(
                 Button::new("change-pw-confirm")
                     .primary()
@@ -917,7 +737,7 @@ impl Render for ChangePasswordForm {
 }
 
 /// 修改主密码弹窗：旧密码 + 新密码 + 确认新密码
-pub fn open_change_password_dialog(window: &mut Window, cx: &mut App) {
+fn open_change_password_dialog(window: &mut Window, cx: &mut App) -> Entity<ChangePasswordForm> {
     let old_state = cx.new(|cx| {
         InputState::new(window, cx)
             .masked(true)
@@ -934,20 +754,85 @@ pub fn open_change_password_dialog(window: &mut Window, cx: &mut App) {
             .placeholder(t("再次输入新主密码"))
     });
 
-    let form = cx.new(|_cx| ChangePasswordForm {
-        old: old_state,
-        new: new_state,
-        confirm: confirm_state,
-        error_old: None,
-        error_new: None,
-        error_confirm: None,
+    let form = cx.new(|cx: &mut Context<ChangePasswordForm>| {
+        for input in [&old_state, &new_state, &confirm_state] {
+            cx.subscribe_in(input, window, |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit(window, cx);
+                }
+            })
+            .detach();
+        }
+        ChangePasswordForm {
+            old: old_state,
+            new: new_state,
+            confirm: confirm_state,
+            saved: false,
+        }
     });
 
+    let dialog_form = form.clone();
     window.open_dialog(cx, move |dialog, _, _| {
-        let form = form.clone();
+        let form = dialog_form.clone();
         dialog
             .title(t("修改主密码"))
             .min_w(px(340.))
+            // 输入框的回车由表单提交处理，禁止弹窗自行关闭。
+            .on_ok(|_, _, _| false)
             .content(move |content, _, _| content.child(form.clone()))
     });
+    form
+}
+
+#[cfg(test)]
+mod change_password_tests {
+    use super::open_change_password_dialog;
+    use gpui_kit::component::{Root, WindowExt as _};
+    use gpui_kit::{
+        div, AppContext as _, Context, IntoElement, Render, TestAppContext, TestDispatcher, Window,
+    };
+
+    struct EmptyView;
+
+    impl Render for EmptyView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    #[test]
+    fn enter_submits_and_validation_dialog_preserves_the_form() {
+        let mut cx = TestAppContext::build(TestDispatcher::new(0), None);
+        cx.update(gpui_kit::init);
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|_| EmptyView);
+            Root::new(view, window, cx)
+        });
+        let confirm = cx.update(|window, cx| {
+            let form = open_change_password_dialog(window, cx);
+            let form = form.read(cx);
+            let old = form.old.clone();
+            let new = form.new.clone();
+            let confirm = form.confirm.clone();
+            old.update(cx, |input, cx| input.set_value("test-current", window, cx));
+            new.update(cx, |input, cx| input.set_value("test-replacement", window, cx));
+            confirm.update(cx, |input, cx| input.set_value("test-mismatch", window, cx));
+            window.draw(cx).clear(cx);
+            confirm.update(cx, |input, cx| input.focus(window, cx));
+            window.draw(cx).clear(cx);
+            confirm
+        });
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, cx| {
+            assert!(window.has_active_dialog(cx));
+            window.close_dialog(cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "the original form must remain open"
+            );
+            assert_eq!(confirm.read(cx).value().as_str(), "test-mismatch");
+            window.close_dialog(cx);
+            assert!(!window.has_active_dialog(cx));
+        });
+    }
 }

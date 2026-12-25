@@ -23,9 +23,6 @@ use std::path::Path;
 pub use model::{Script, ScriptAction};
 pub use runlog::RunLog;
 
-#[cfg(windows)]
-pub use engine::SapScriptEngine;
-
 /// 默认执行延迟：等 SAP 界面加载完成（脚本可用 default_delay_ms 覆盖）
 pub const DEFAULT_RUN_DELAY_MS: u64 = 3000;
 
@@ -109,131 +106,243 @@ pub fn parse_vbs_file(path: &Path) -> Result<Vec<ScriptAction>, ScriptError> {
     Ok(actions)
 }
 
-/// 执行已保存的脚本文件：自动按后缀识别 JSON（原生）或 .vbs（SAP 录制）。
-///
-/// `log` 为执行日志句柄（见 [`runlog`]）：传入则逐动作落日志。
-pub fn run_script_file(path: &Path, log: Option<&RunLog>) -> Result<(), ScriptError> {
-    if path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case("vbs"))
-        .unwrap_or(false)
-    {
-        let actions = parse_vbs_file(path)?;
-        run_actions(&actions, DEFAULT_RUN_DELAY_MS, log)
-    } else {
-        let script = store::load_script(path)?;
-        run_script(&script, log)
-    }
-}
-
-/// 已打开会话的摘要（会话感知执行用）。
-#[derive(Debug, Clone)]
-pub struct SessionRef {
-    /// 连接下标（GuiApplication.Children(i)）
-    pub connection: usize,
-    /// 会话下标（GuiConnection.Children(j)）
-    pub session: usize,
-    /// 系统标识（如 DEV/PRD）
+/// The authenticated identity shown by SAP GUI must match all three fields.
+#[derive(Debug)]
+pub(crate) struct SessionIdentity {
     pub system: String,
-    /// Client（如 100）
     pub client: String,
-    /// 登录账号
     pub user: String,
 }
 
-/// 枚举当前 SAP GUI 已打开的全部会话。
-///
-/// SAP GUI 未启动 / 未启用 scripting 时返回错误（调用方按「无会话」处理）。
-pub fn list_open_sessions() -> Result<Vec<SessionRef>, ScriptError> {
+impl SessionIdentity {
+    pub fn validate(&self) -> Result<(), ScriptError> {
+        if [&self.system, &self.client, &self.user]
+            .iter()
+            .any(|value| value.trim().is_empty())
+        {
+            return Err(ScriptError::Assert(
+                "请补齐凭据的 SAP 系统、集团和账号后再执行脚本".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(any(windows, test))]
+    fn matches(&self, actual: &Self) -> bool {
+        self.validate().is_ok()
+            && self
+                .system
+                .trim()
+                .eq_ignore_ascii_case(actual.system.trim())
+            && self.client.trim() == actual.client.trim()
+            && self.user.trim().eq_ignore_ascii_case(actual.user.trim())
+    }
+
+    #[cfg(any(windows, test))]
+    fn select<'a, T>(
+        &self,
+        sessions: &'a [T],
+        identity: impl Fn(&T) -> &Self,
+    ) -> Result<Option<&'a T>, ScriptError> {
+        let mut matching = sessions
+            .iter()
+            .filter(|session| self.matches(identity(session)));
+        let first = matching.next();
+        if matching.next().is_some() {
+            return Err(ScriptError::Assert(
+                "存在多个匹配的 SAP 会话，请关闭多余的会话后再执行脚本".into(),
+            ));
+        }
+        Ok(first)
+    }
+
+    #[cfg(any(windows, test))]
+    fn select_new<'a, T>(
+        &self,
+        sessions: &'a [T],
+        identity: impl Fn(&T) -> &Self,
+        was_open: impl Fn(&T) -> bool,
+    ) -> Result<Option<&'a T>, ScriptError> {
+        Ok(self
+            .select(sessions, identity)?
+            .filter(|session| !was_open(session)))
+    }
+}
+
+/// Keep pre-login COM references on this thread so a reused session index cannot
+/// be mistaken for a session opened by this login.
+pub(crate) struct ScriptSessions {
     #[cfg(windows)]
-    {
-        Ok(engine::SapScriptEngine::enumerate_sessions()?
-            .into_iter()
-            .map(|i| SessionRef {
-                connection: i.connection,
-                session: i.session,
-                system: i.system,
-                client: i.client,
-                user: i.user,
+    tracker: engine::SessionTracker,
+}
+
+impl ScriptSessions {
+    pub fn capture() -> Result<Self, ScriptError> {
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                tracker: engine::SessionTracker::capture()?,
             })
-            .collect())
+        }
+        #[cfg(not(windows))]
+        {
+            Err(ScriptError::Com("SAP 会话选择仅支持 Windows".into()))
+        }
     }
-    #[cfg(not(windows))]
-    {
-        Err(ScriptError::Com(
-            "会话枚举仅支持 Windows + 已启用 scripting 的 SAP GUI".into(),
-        ))
+
+    pub fn run_existing(
+        &self,
+        target: &SessionIdentity,
+        path: &Path,
+        log: &RunLog,
+    ) -> Result<bool, ScriptError> {
+        #[cfg(windows)]
+        {
+            let Some(session) = target.select(&self.tracker.before, |session| &session.target)?
+            else {
+                return Ok(false);
+            };
+            log.note("在唯一匹配系统、集团和账号的已登录会话中执行");
+            run_selected(session, target, path, log)?;
+            Ok(true)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (target, path, log);
+            Err(ScriptError::Com("SAP 脚本执行仅支持 Windows".into()))
+        }
+    }
+
+    pub fn run_after_login(
+        &self,
+        target: &SessionIdentity,
+        path: &Path,
+        log: &RunLog,
+    ) -> Result<(), ScriptError> {
+        #[cfg(windows)]
+        {
+            use std::time::{Duration, Instant};
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut last_scan_error = None;
+            while Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(500));
+                let sessions = match engine::SessionTracker::scan() {
+                    Ok(sessions) => sessions,
+                    Err(e) => {
+                        last_scan_error = Some(e);
+                        continue;
+                    }
+                };
+                if let Some(session) = target.select_new(
+                    &sessions,
+                    |session| &session.target,
+                    |session| self.tracker.was_open(session),
+                )? {
+                    log.note("在唯一匹配系统、集团和账号的新登录会话中执行");
+                    return run_selected(session, target, path, log);
+                }
+            }
+            if let Some(e) = last_scan_error {
+                log.note(&format!("读取 SAP 会话信息失败：{e}"));
+            }
+            Err(ScriptError::Assert(
+                "30 秒内未确认新的 SAP 登录会话。请检查 SAP 登录结果，脚本尚未执行".into(),
+            ))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (target, path, log);
+            Err(ScriptError::Com("SAP 脚本执行仅支持 Windows".into()))
+        }
     }
 }
 
-/// 在指定会话执行脚本文件（JSON 原生或 .vbs）。
-///
-/// 与 `run_script_file` 的区别：不附着首会话，而是按调用方给出的
-/// 连接/会话下标定向附着——由上层先 `list_open_sessions` 匹配凭据。
-pub fn run_script_file_in_session(
+#[cfg(windows)]
+fn run_selected(
+    session: &engine::LiveSession,
+    target: &SessionIdentity,
     path: &Path,
-    connection: usize,
-    session: usize,
-    log: Option<&RunLog>,
+    log: &RunLog,
 ) -> Result<(), ScriptError> {
-    #[cfg(windows)]
+    let (actions, delay_ms) = if path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("vbs"))
     {
-        let is_vbs = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("vbs"))
-            .unwrap_or(false);
-        let (actions, delay_ms) = if is_vbs {
-            (parse_vbs_file(path)?, DEFAULT_RUN_DELAY_MS)
-        } else {
-            let script = store::load_script(path)?;
-            (script.actions, script.default_delay_ms)
-        };
-        let engine = engine::SapScriptEngine::attach_to(connection, session)?;
-        engine.run_script(&actions, delay_ms, log)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (path, connection, session, log);
-        Err(ScriptError::Com(
-            "脚本执行仅支持 Windows + 已启用 scripting 的 SAP GUI".into(),
-        ))
-    }
+        (parse_vbs_file(path)?, DEFAULT_RUN_DELAY_MS)
+    } else {
+        let script = store::load_script(path)?;
+        (script.actions, script.default_delay_ms)
+    };
+    session.run_script(target, &actions, delay_ms, Some(log))
 }
 
-/// 执行原生脚本结构。
-pub fn run_script(script: &Script, log: Option<&RunLog>) -> Result<(), ScriptError> {
-    #[cfg(windows)]
-    {
-        let engine = SapScriptEngine::attach()?;
-        engine.run_script(&script.actions, script.default_delay_ms, log)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (script, log);
-        Err(ScriptError::Com(
-            "脚本执行仅支持 Windows + 已启用 scripting 的 SAP GUI".into(),
-        ))
-    }
-}
+#[cfg(test)]
+mod session_tests {
+    use super::*;
 
-/// 直接执行动作序列（默认延迟 3 秒，等界面加载）。
-pub fn run_actions(
-    actions: &[ScriptAction],
-    default_delay_ms: u64,
-    log: Option<&RunLog>,
-) -> Result<(), ScriptError> {
-    #[cfg(windows)]
-    {
-        let engine = SapScriptEngine::attach()?;
-        engine.run_script(actions, default_delay_ms, log)
+    fn identity(system: &str, client: &str, user: &str) -> SessionIdentity {
+        SessionIdentity {
+            system: system.into(),
+            client: client.into(),
+            user: user.into(),
+        }
     }
-    #[cfg(not(windows))]
-    {
-        let _ = (actions, default_delay_ms, log);
-        Err(ScriptError::Com(
-            "脚本执行仅支持 Windows + 已启用 scripting 的 SAP GUI".into(),
-        ))
+
+    #[test]
+    fn selects_the_unique_authenticated_session_even_when_it_is_not_first() {
+        let target = identity("DEV", "030", "alice");
+        let sessions = [
+            identity("PRD", "030", "alice"),
+            identity("DEV", "100", "alice"),
+            identity("DEV", "030", "bob"),
+            identity("DEV", "030", ""),
+            identity("dev", "030", "ALICE"),
+        ];
+        let selected = target
+            .select(&sessions, |session| session)
+            .unwrap()
+            .unwrap();
+        assert!(std::ptr::eq(selected, &sessions[4]));
+    }
+
+    #[test]
+    fn refuses_unknown_wrong_and_ambiguous_identities() {
+        let target = identity("DEV", "030", "alice");
+        let sessions = [identity("DEV", "30", "alice"), identity("DEV", "030", "")];
+        assert!(target
+            .select(&sessions, |session| session)
+            .unwrap()
+            .is_none());
+        assert!(identity("", "030", "alice").validate().is_err());
+        let sessions = [
+            identity("DEV", "030", "ALICE"),
+            identity("dev", "030", "alice"),
+        ];
+        assert!(target.select(&sessions, |session| session).is_err());
+    }
+
+    #[test]
+    fn post_login_requires_a_new_match_and_refuses_ambiguity() {
+        let target = identity("DEV", "030", "alice");
+        let old = (17, identity("DEV", "030", "alice"));
+        let new = (23, identity("DEV", "030", "ALICE"));
+        let sessions = [old, new];
+        let was_open = |session: &(u32, SessionIdentity)| session.0 == 17;
+        assert!(target
+            .select_new(&sessions[..1], |session| &session.1, was_open)
+            .unwrap()
+            .is_none());
+        assert!(target
+            .select_new(&sessions, |session| &session.1, was_open)
+            .is_err());
+        assert_eq!(
+            target
+                .select_new(&sessions[1..], |session| &session.1, was_open)
+                .unwrap()
+                .unwrap()
+                .0,
+            23
+        );
     }
 }

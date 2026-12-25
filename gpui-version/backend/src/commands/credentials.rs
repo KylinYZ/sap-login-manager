@@ -827,18 +827,17 @@ pub fn batch_login(
         (creds, key, enc_version, custom_sap_path)
     };
 
-    let mut success_count = 0;
     let now = Utc::now();
-    let mut success_ids: Vec<String> = Vec::new();
+    let mut launched_ids: Vec<String> = Vec::new();
 
-    /// 把已成功条目的登录记账落盘（提前退出路径共用）。
+    /// 记录已发起的登录，用于常用和最近使用排序。
     /// 记账属尽力而为：锁毒化/保存失败仅记日志，不覆盖真正的业务错误。
-    fn apply_success_accounting(
+    fn record_launches(
         store: &Mutex<StoreData>,
-        success_ids: &[String],
+        launched_ids: &[String],
         now: chrono::DateTime<Utc>,
     ) {
-        if success_ids.is_empty() {
+        if launched_ids.is_empty() {
             return;
         }
         let mut s = match store.lock() {
@@ -848,7 +847,7 @@ pub fn batch_login(
                 return;
             }
         };
-        for sid in success_ids {
+        for sid in launched_ids {
             if let Some(c) = s.credentials.iter_mut().find(|c| &c.id == sid) {
                 c.login_count += 1;
                 c.last_login_at = Some(now);
@@ -865,15 +864,15 @@ pub fn batch_login(
             std::thread::sleep(std::time::Duration::from_secs(interval_secs));
         }
 
-        // 解密失败同样要先记账已成功条目，否则前面几次成功登录的计数丢失
+        // 解密失败时仍保留此前发起的登录记录。
         let password = if enc_version >= 1 {
             match decrypt_gcm(&cred.encrypted_password, &key) {
                 Ok(p) => p,
                 Err(e) => {
-                    apply_success_accounting(store, &success_ids, now);
+                    record_launches(store, &launched_ids, now);
                     return Err(CommandError::External(format!(
-                        "解密 {} 失败: {}（已成功登录 {} 个，请勿重复登录）",
-                        cred.connection_id, e, success_count
+                        "解密 {} 失败: {}（已发起 {} 条登录，请先检查 SAP 窗口）",
+                        cred.connection_id, e, launched_ids.len()
                     )));
                 }
             }
@@ -881,10 +880,10 @@ pub fn batch_login(
             match decrypt(&cred.encrypted_password, &key) {
                 Ok(p) => p,
                 Err(e) => {
-                    apply_success_accounting(store, &success_ids, now);
+                    record_launches(store, &launched_ids, now);
                     return Err(CommandError::External(format!(
-                        "解密 {} 失败: {}（已成功登录 {} 个，请勿重复登录）",
-                        cred.connection_id, e, success_count
+                        "解密 {} 失败: {}（已发起 {} 条登录，请先检查 SAP 窗口）",
+                        cred.connection_id, e, launched_ids.len()
                     )));
                 }
             }
@@ -918,25 +917,22 @@ pub fn batch_login(
 
         match crate::sap_automation::login_to_sap(&params) {
             Ok(()) => {
-                success_ids.push(cred.id.clone());
-                success_count += 1;
+                launched_ids.push(cred.id.clone());
             }
             Err(e) => {
-                // 保存已成功的登录计数后再返回错误（与解密失败路径共用记账函数）
-                apply_success_accounting(store, &success_ids, now);
+                // 保留此前发起的登录记录再返回启动错误。
+                record_launches(store, &launched_ids, now);
                 return Err(CommandError::External(format!(
-                    "登录 {} 失败: {}（已成功登录 {} 个，请勿重复登录）",
-                    cred.connection_id, e, success_count
+                    "无法发起 {} 的登录: {}（已发起 {} 条登录，请先检查 SAP 窗口）",
+                    cred.connection_id, e, launched_ids.len()
                 )));
             }
         }
     }
 
-    // 阶段3：记账（尽力而为语义，见 apply_success_accounting）——此前
-    // save_store 失败会 ? 提前返回：全部已成功登录的记账丢失且报存储
-    // 错误，但 SAP 会话实际已全部打开，用户重试将开出重复会话
-    apply_success_accounting(store, &success_ids, now);
-    Ok(success_count)
+    // 启动进程只确认请求已发起，SAP 的认证结果在 GUI 中查看。
+    record_launches(store, &launched_ids, now);
+    Ok(launched_ids.len())
 }
 
 #[cfg(test)]

@@ -3,7 +3,6 @@
 //! 对应 Tauri 版 `SetupPage` + `UnlockPage`（src/components/common.tsx）
 //! - 首次使用：主密码 + 确认密码 + 创建按钮
 //! - 已有主密码：主密码 + 解锁按钮
-//! - 免密模式：本次运行内锁定后可一键快速解锁（会话密码仅存内存）
 
 use super::i18n::t;
 use super::MasterSecret;
@@ -31,8 +30,6 @@ pub struct UnlockPage {
     confirm: Entity<InputState>,
     /// 错误提示
     error: Option<String>,
-    /// 免密模式会话密码（本次运行内锁定后可快速解锁；受保护副本，析构自动清零）
-    session_password: Option<MasterSecret>,
     /// 根视图弱引用（解锁成功后切换路由）
     weak_app: WeakEntity<crate::ui::SapApp>,
 }
@@ -40,7 +37,6 @@ pub struct UnlockPage {
 impl UnlockPage {
     pub fn new(
         is_setup: bool,
-        session_password: Option<MasterSecret>,
         weak_app: WeakEntity<crate::ui::SapApp>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -83,7 +79,6 @@ impl UnlockPage {
             password,
             confirm,
             error: None,
-            session_password,
             weak_app,
         }
     }
@@ -134,19 +129,6 @@ impl UnlockPage {
                     self.fail(&e.to_string(), cx)
                 }
             }
-        }
-    }
-
-    /// 免密模式快速解锁（使用会话中保存的主密码）
-    fn quick_unlock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(pw) = self.session_password.clone() else {
-            return;
-        };
-        let store = AppState::global(cx).store.clone();
-        match auth::verify_master_password(&store, &pw) {
-            Ok(true) => self.on_unlocked(pw, window, cx),
-            Ok(false) => self.fail(t("主密码错误"), cx),
-            Err(e) => self.fail(&e.to_string(), cx),
         }
     }
 
@@ -216,7 +198,6 @@ impl Focusable for UnlockPage {
 impl Render for UnlockPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_setup = self.is_setup;
-        let has_quick_unlock = !is_setup && self.session_password.is_some();
 
         div()
             .id("unlock-page")
@@ -292,21 +273,6 @@ impl Render for UnlockPage {
                                                 this.submit(window, cx);
                                             })),
                                     )
-                                    // 免密快速解锁：secondary 实底 + 闪电图标——
-                                    // 原 outline 描边在浅色解锁页上边框过淡几乎不可辨（用户反馈）
-                                    .when(has_quick_unlock, |this| {
-                                        this.child(
-                                            Button::new("quick-unlock")
-                                                .secondary()
-                                                .icon(IconName::Zap)
-                                                .label(t("快速解锁（免密）"))
-                                                .w_full()
-                                                .mt_2()
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.quick_unlock(window, cx);
-                                                })),
-                                        )
-                                    })
                                     // 首次使用提示
                                     .when(is_setup, |this| {
                                         this.child(

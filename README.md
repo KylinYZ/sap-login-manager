@@ -13,7 +13,7 @@ SAP 登录管理器是一款 Windows 桌面工具，用于管理 SAP 连接和�
 - 手动添加、搜索和分组管理 SAP 连接，支持单条和批量登录。
 - 导入本机 SAP Logon 连接或指向 `sapshcut.exe` 的 Windows 快捷方式。
 - 使用 `.sapconfig` 分享连接配置，接收者导入后填写自己的账号信息。
-- 用主密码保护本地凭据，支持自动锁定和剪贴板自动清空。
+- 用主密码保护本地凭据，支持手动锁定和剪贴板自动清空。关窗后从托盘恢复可继续使用当前会话。
 
 安装、导入、登录、备份和迁移见[使用说明](gpui-version/docs/USAGE.md)。界面与后端源码分别位于 `gpui-version/app` 和 `gpui-version/backend`。
 

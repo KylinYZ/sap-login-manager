@@ -351,9 +351,7 @@ fn en_lookup(key: &'static str) -> &'static str {
         "新主密码（至少 6 位）" => "New Master Password (min 6 chars)",
         "再次输入新主密码" => "Re-enter New Master Password",
         "确认修改" => "Confirm",
-        "自动锁定" => "Auto Lock",
         "分钟" => "min",
-        "免密模式" => "Password-free Mode",
         "数据" => "Data",
         "SAP Logon 路径" => "SAP Logon Path",
         "批量登录间隔" => "Batch Logon Interval",
@@ -403,6 +401,9 @@ fn en_lookup(key: &'static str) -> &'static str {
         "请输入当前主密码" => "Please enter the current master password",
         "新主密码至少 6 位" => "New password must be at least 6 characters",
         "两次输入的新密码不一致" => "Passwords do not match",
+        "修改主密码失败" => "Could not change master password",
+        "请核对输入后重试。" => "Check your entries and try again.",
+        "请根据提示排除问题后重试。" => "Resolve the reported issue and try again.",
         "主密码已修改，所有凭据已重新加密" => {
             "Master password changed; all credentials re-encrypted"
         }
@@ -413,7 +414,6 @@ fn en_lookup(key: &'static str) -> &'static str {
         "主密码" => "Master Password",
         "确认密码" => "Confirm Password",
         "设置主密码" => "Set Master Password",
-        "清除记忆密码失败：{e}" => "Failed to clear remembered password: {e}",
 
         // === 托盘菜单 ===
         "显示主窗口" => "Show Main Window",
@@ -422,6 +422,16 @@ fn en_lookup(key: &'static str) -> &'static str {
         // === 表单脏确认 / 批量登录缺失提示 / 删除确认（v1.6.0 复查补录） ===
         "放弃修改？" => "Discard changes?",
         "继续编辑" => "Keep Editing",
+        "暂不能锁定" => "Cannot lock now",
+        "当前有操作正在进行。" => "An operation is still running.",
+        "请等待操作完成后再锁定。" => "Wait for the operation to finish before locking.",
+        "请填写主密码后重试。" => "Enter the master password and try again.",
+        "请先选择导入文件。" => "Select a file to import first.",
+        "退出以继续安装？" => "Quit to continue installation?",
+        "有未保存的修改。继续编辑会中止本次安装，放弃修改将退出程序。" => {
+            "You have unsaved changes. Keep editing to stop installation, or discard changes and quit."
+        }
+        "放弃修改并退出" => "Discard and Quit",
         "放弃修改" => "Discard",
         "有未保存的修改，确定放弃并返回主界面吗？" => {
             "You have unsaved changes. Discard and go back?"
@@ -552,13 +562,8 @@ fn en_lookup(key: &'static str) -> &'static str {
         "10 秒" => "10s",
         "30 秒" => "30s",
         "60 秒" => "60s",
-        "1 分钟" => "1 min",
-        "3 分钟" => "3 min",
-        "10 分钟" => "10 min",
-        "30 分钟" => "30 min",
         "不清空" => "Never",
         "无间隔" => "None",
-        "不锁定" => "Never",
 
         // === 标点分隔符 ===
         "、" => ", ",
@@ -566,18 +571,10 @@ fn en_lookup(key: &'static str) -> &'static str {
 
         // === 补充 ===
         "20 秒" => "20s",
-        "5 分钟" => "5 min",
         "Enter 登录" => "Enter to Logon",
         "Enter 或再点一次登录" => "Enter or click again to Logon",
         "修改…" => "Change…",
         "如 p:CN=ERP, O=Company, C=DE" => "e.g. p:CN=ERP, O=Company, C=DE",
-        "无操作指定时间后自动锁定应用" => "Auto-lock after a period of inactivity",
-        "验证主密码后，本次运行内锁定无需再次输入；重启后仍需输入主密码。" => {
-            "After verification, unlocking within this session needs no password; a restart still requires it."
-        }
-        "验证后本次运行内锁定免输入（重启后仍需输入主密码）" => {
-            "After verification, unlock without a password for this session only (restart still requires it)"
-        }
 
         // === 搜索与列表 ===
         "搜索凭据，Enter 直接登录…" => "Search credentials, Enter to logon…",
@@ -639,7 +636,7 @@ fn en_lookup(key: &'static str) -> &'static str {
         "正在登录中，请稍候…" => "Logging on, please wait…",
         "登录中…" => "Logging on…",
         "开始批量登录 {count} 个凭据…" => "Batch logon of {count} credential(s)…",
-        "批量登录完成：成功 {n} 个" => "Batch logon done: {n} succeeded",
+        "已发起 {n} 条 SAP 登录" => "Started {n} SAP logon requests",
         "批量登录中断：{e}" => "Batch logon aborted: {e}",
         "该凭据未设置密码" => "This credential has no password",
         "密码已复制到剪贴板" => "Password copied to clipboard",
@@ -703,14 +700,7 @@ fn en_lookup(key: &'static str) -> &'static str {
             "Set a master password to protect your credentials"
         }
         "输入主密码以验证" => "Enter master password to verify",
-        "验证并开启" => "Verify & Enable",
         "验证并导出" => "Verify & Export",
-        "已开启免密模式" => "Password-free mode enabled",
-        "已关闭免密模式" => "Password-free mode disabled",
-        "开启免密模式" => "Enable Password-free",
-        "开启失败：{e}" => "Enable failed: {e}",
-        "快速解锁（免密）" => "Quick Unlock",
-        "已闲置超时，自动锁定" => "Auto-locked due to inactivity",
         // === SAP Logon 快捷打开 / 主题切换（标题栏与活动栏） ===
         "打开 SAP Logon" => "Open SAP Logon",
         "SAP Logon 已启动" => "SAP Logon started",
@@ -790,10 +780,6 @@ fn en_lookup(key: &'static str) -> &'static str {
         "最小化到托盘" => "Minimize to Tray",
         "最小化时隐藏窗口，从托盘左键唤回" => {
             "Hide window on minimize; click tray icon to restore"
-        }
-        "关闭窗口时最小化到托盘" => "Minimize to Tray on Close",
-        "点关闭按钮不退出，从托盘菜单退出可彻底关闭" => {
-            "Close button hides to tray; quit from the tray menu"
         }
         "紧凑模式" => "Compact Mode",
         "更小的卡片高度，列表显示更多凭据" => {
@@ -934,8 +920,8 @@ fn en_lookup(key: &'static str) -> &'static str {
         "全局热键注册失败：{e}。托盘菜单仍可唤回窗口。" => {
             "Failed to register global hotkey: {e}. The tray menu can still restore the window."
         }
-        "托盘初始化失败：{e}。关闭窗口将直接退出应用。" => {
-            "Tray initialization failed: {e}. Closing the window will quit the app."
+        "托盘初始化失败：{e}。关闭窗口后可从任务栏恢复。" => {
+            "Tray initialization failed: {e}. Restore the window from the taskbar after closing it."
         }
         "主密码已修改，请重新解锁" => "Master password changed — please unlock again",
         "保存主题设置失败：{e}" => "Failed to save the theme setting: {e}",
@@ -1009,10 +995,6 @@ mod tests {
         assert_eq!(en_lookup("显示主窗口"), "Show Main Window");
         assert_eq!(en_lookup("退出"), "Quit");
         assert_eq!(
-            en_lookup("清除记忆密码失败：{e}"),
-            "Failed to clear remembered password: {e}"
-        );
-        assert_eq!(
             en_lookup("删除脚本失败：{e}"),
             "Failed to delete script: {e}"
         );
@@ -1031,15 +1013,6 @@ mod tests {
             "Failed to save settings: {e}"
         );
         assert_eq!(en_lookup("天"), "days");
-        // v4 新增文案：免密语义变更与保存失败提示
-        assert_eq!(
-            en_lookup("验证后本次运行内锁定免输入（重启后仍需输入主密码）"),
-            "After verification, unlock without a password for this session only (restart still requires it)"
-        );
-        assert_eq!(
-            en_lookup("验证主密码后，本次运行内锁定无需再次输入；重启后仍需输入主密码。"),
-            "After verification, unlocking within this session needs no password; a restart still requires it."
-        );
         assert_eq!(
             en_lookup("保存设置失败：{e}"),
             "Failed to save settings: {e}"
@@ -1059,8 +1032,8 @@ mod tests {
         );
         // v5 批 2：可见错误通道与降级提示
         assert_eq!(
-            en_lookup("托盘初始化失败：{e}。关闭窗口将直接退出应用。"),
-            "Tray initialization failed: {e}. Closing the window will quit the app."
+            en_lookup("托盘初始化失败：{e}。关闭窗口后可从任务栏恢复。"),
+            "Tray initialization failed: {e}. Restore the window from the taskbar after closing it."
         );
         assert_eq!(
             en_lookup("主密码已修改，请重新解锁"),

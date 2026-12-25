@@ -1,9 +1,5 @@
 //! 全局应用状态
 
-use std::cell::RefCell;
-use std::rc::Rc;
-use std::time::Instant;
-
 use gpui_kit::component::theme::ThemeMode;
 use gpui_kit::{App, WeakEntity};
 use sap_backend::Store;
@@ -19,8 +15,6 @@ pub struct AppState {
     pub main_page: Option<WeakEntity<MainPage>>,
     /// 根视图弱引用（子视图绕过 action 焦点链直接打开面板，如分组管理）
     pub weak_app: Option<WeakEntity<SapApp>>,
-    /// 最近一次键鼠活动时间（自动锁定计时基准）
-    pub last_activity: Rc<RefCell<Instant>>,
     /// Windows 原生集成（系统托盘 + 全局热键），持有即生效
     #[cfg(windows)]
     pub native: Option<crate::native_integration::NativeIntegration>,
@@ -35,7 +29,6 @@ impl AppState {
             store: store.clone(),
             main_page: None,
             weak_app: None,
-            last_activity: Rc::new(RefCell::new(Instant::now())),
             #[cfg(windows)]
             native: None,
         });
@@ -55,11 +48,6 @@ impl AppState {
     pub fn global_mut(cx: &mut App) -> &mut Self {
         cx.global_mut::<Self>()
     }
-}
-
-/// 记录一次用户活动（重置自动锁定闲置计时）
-pub fn touch_activity(cx: &App) {
-    *AppState::global(cx).last_activity.borrow_mut() = Instant::now();
 }
 
 /// 应用主题："light" | "dark" | "system"

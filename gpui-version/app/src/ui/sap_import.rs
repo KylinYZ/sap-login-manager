@@ -12,15 +12,14 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
-    h_flex, v_flex,
+    h_flex, v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use sap_cmd::{LandscapeRowKey, LandscapeStatus, landscape_row_key as row_key};
+use sap_cmd::{landscape_row_key as row_key, LandscapeRowKey, LandscapeStatus};
 use std::collections::{HashMap, HashSet};
 
 use sap_backend::commands::sap as sap_cmd;
@@ -28,8 +27,8 @@ use sap_backend::models::SapConnection;
 
 use crate::state::AppState;
 
-use super::SapApp;
 use super::main_page::MainPage;
+use super::SapApp;
 
 /// 导入表格委托
 struct ImportTableDelegate {
@@ -494,8 +493,12 @@ impl SapImportPage {
         Self::create(weak_main, weak_app, true, window, cx)
     }
 
-    pub(super) fn is_committing(&self) -> bool {
+    pub(super) fn is_committing(&self, cx: &App) -> bool {
         self.committing
+            || self
+                .backup_panel
+                .as_ref()
+                .is_some_and(|panel| panel.read(cx).is_committing())
     }
 
     fn create(
@@ -615,6 +618,9 @@ impl SapImportPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_committing(cx) {
+            return;
+        }
         self.source = source;
         if source != super::ImportSource::SapConfig && self.backup_panel.is_none() {
             let pw_state = cx.new(|cx| {
@@ -643,9 +649,13 @@ impl SapImportPage {
         if let [conn] = conns.as_slice() {
             if delegate.single_candidate() {
                 let draft = sap_cmd::landscape_draft(conn);
-                if let Some(app) = self.weak_app.upgrade() {
-                    app.update(cx, |app, cx| app.open_landscape_draft(draft, window, cx));
-                }
+                // 切换面板会读取当前导入页的提交状态，须等本次点击更新结束。
+                let weak_app = self.weak_app.clone();
+                window.defer(cx, move |window, cx| {
+                    if let Some(app) = weak_app.upgrade() {
+                        app.update(cx, |app, cx| app.open_landscape_draft(draft, window, cx));
+                    }
+                });
                 return;
             }
         }
@@ -825,10 +835,10 @@ impl Render for SapImportPage {
                         .text_size(px(super::tokens::TS_BASE))
                         .text_color(cx.theme().muted_foreground)
                         .child(match self.gui_count {
-                            _ if crate::preview_mode() => {
-                                t("预览模式仅使用隔离的示例配置。请正常启动以读取本机 SAP Logon。")
-                                    .to_string()
-                            }
+                            _ if crate::preview_mode() => t(
+                                "预览模式仅使用隔离的示例配置。请正常启动以读取本机 SAP Logon。",
+                            )
+                            .to_string(),
                             Some(0) => t("未检测到 SAP GUI。登录前请安装，或在高级设置中指定。")
                                 .to_string(),
                             Some(count) => tf(
@@ -908,11 +918,106 @@ impl Render for SapImportPage {
 
 #[cfg(test)]
 mod selection_tests {
-    use super::{ImportTableDelegate, LandscapeStatus, SapConnection, row_key};
+    use super::{
+        row_key, AppState, ImportTableDelegate, LandscapeStatus, SapApp, SapConnection,
+        SapImportPage,
+    };
+    use gpui_kit::{component::Root, AppContext as _, TestAppContext, TestDispatcher};
     use std::collections::HashMap;
 
     fn connection(id: &str) -> SapConnection {
         serde_json::from_value(serde_json::json!({"name": id, "uuid": id})).unwrap()
+    }
+
+    #[test]
+    fn legacy_import_commit_prevents_exit_and_source_switch() {
+        use super::super::{window_finish_state_for, ImportSource, WindowFinish};
+
+        let mut cx = TestAppContext::build(TestDispatcher::new(0), None);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            AppState::init(cx);
+        });
+        let mut app_handle = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let app = cx.new(|cx| SapApp::new(window, cx));
+            app.update(cx, |app, cx| {
+                app.unlock(super::super::MasterSecret::new("offline test".into()), window, cx);
+            });
+            app_handle = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = app_handle.expect("app created");
+        cx.update(|window, cx| {
+            let main = app.read(cx).main_page.as_ref().unwrap().downgrade();
+            let page = cx.new(|cx| SapImportPage::new_legacy(main, app.downgrade(), window, cx));
+            app.update(cx, |app, cx| app.set_panel("Offline import", "import", page.clone().into(), cx));
+            let backup = page.read(cx).backup_panel.clone().expect("legacy import exists");
+            for source in [ImportSource::Backup, ImportSource::Bat] {
+                page.update(cx, |page, cx| page.switch_source(source, window, cx));
+                backup.update(cx, |panel, _| panel.set_committing_for_test(true));
+                assert!(matches!(window_finish_state_for(cx, true), WindowFinish::Busy));
+                page.update(cx, |page, cx| {
+                    page.switch_source(ImportSource::SapConfig, window, cx);
+                    assert!(page.source == source);
+                });
+                backup.update(cx, |panel, _| panel.set_committing_for_test(false));
+                assert!(matches!(window_finish_state_for(cx, true), WindowFinish::Ready));
+            }
+        });
+    }
+
+    #[test]
+    fn single_landscape_confirmation_opens_editor_after_page_update() {
+        let mut cx = TestAppContext::build(TestDispatcher::new(0), None);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            AppState::init(cx);
+        });
+        let mut app_handle = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let app = cx.new(|cx| SapApp::new(window, cx));
+            app.update(cx, |app, cx| {
+                app.unlock(
+                    super::super::MasterSecret::new("offline test".into()),
+                    window,
+                    cx,
+                );
+            });
+            app_handle = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = app_handle.expect("app created");
+
+        cx.update(|window, cx| {
+            let main = app.read(cx).main_page.as_ref().unwrap().downgrade();
+            // Seed the table without scanning the machine's SAP Logon files.
+            let page = cx.new(|cx| SapImportPage::new_legacy(main, app.downgrade(), window, cx));
+            let conn: SapConnection = serde_json::from_value(serde_json::json!({
+                "name": "Offline example", "uuid": "test-service", "server": "sap.example.invalid",
+                "connection_type": "direct", "system_id": "DEV", "system_number": "00", "client": "030",
+            })).unwrap();
+            app.update(cx, |app, cx| app.set_panel("Offline import", "import", page.clone().into(), cx));
+            page.update(cx, |page, cx| {
+                page.switch_source(super::super::ImportSource::SapConfig, window, cx);
+                page.table.update(cx, |table, _| {
+                    let statuses = HashMap::from([(row_key(&conn), LandscapeStatus::New)]);
+                    table.delegate_mut().set_data(vec![conn], statuses);
+                });
+                page.do_import(window, cx);
+                assert!(app.read(cx).active_form().is_none());
+            });
+        });
+        cx.update(|window, cx| {
+            assert!(app.read(cx).active_form().is_some());
+            assert!(!AppState::global(cx)
+                .store
+                .lock()
+                .credentials
+                .iter()
+                .any(|item| item.uuid == "test-service"));
+            window.draw(cx).clear(cx);
+        });
     }
 
     #[test]
@@ -929,6 +1034,7 @@ mod selection_tests {
             (row_key(&conflict), LandscapeStatus::SourceConflict),
         ]);
         table.set_data(vec![new_a, new_b, existing, conflict], statuses);
+        assert!(!table.single_candidate());
         let selected: Vec<_> = table
             .take_selected()
             .into_iter()
