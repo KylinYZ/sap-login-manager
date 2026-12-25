@@ -1,44 +1,35 @@
-# Dependencies
-node_modules/
-
-# Build output
+# Build output and binaries
 dist/
 target/
-
-# Tauri
-gen/
-
-# IDE
-.vscode/
-.idea/
-*.swp
-*.swo
-
-# Tool workspace data (local only)
-.workbuddy/
-.trae-html-share-packages/
-.uploads/
-
-# OS
-.DS_Store
-Thumbs.db
-
-# Environment
-.env
-.env.local
-
-# Logs
-*.log
-
-# Runtime data (凭据存储，含加密密码，不可提交)
-data/
-
-# Build artifacts
 *.exe
 *.dll
 *.pdb
 
-# Debug / diagnostic output (临时调试产物,不提交)
-tauri-version/src-tauri/stdout*.txt
-tauri-version/src-tauri/stderr*.txt
+# IDE and local tooling
+.vscode/
+.idea/
+*.swp
+*.swo
+.workbuddy/
+.trae-html-share-packages/
+.uploads/
+
+# OS and local environment
+.DS_Store
+Thumbs.db
+.env
+.env.*
+!.env.example
+*.log
+
+# Local credential stores, previews, and exports
+data/
+preview-data/
+sap-credentials-*.json
+*.lnk
+*.sapconfig
+!/gpui-version/packaging/example.sapconfig
+
+# Local screenshots and handover notes
 app-screenshot-*.png
+/gpui-version/docs/登录管理器改版/
