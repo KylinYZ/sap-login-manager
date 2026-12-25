@@ -1303,10 +1303,14 @@ mod smoke_tests {
             window.draw(cx).clear(cx);
             window.viewport_size()
         });
-        let simple = cx
-            .debug_bounds("simple-connection-row")
-            .expect("simple row painted");
-        assert!(simple.size.width >= initial.width - gpui_kit::px(40.));
+        // GPUI 仅在调试构建中记录选择器的布局边界。
+        #[cfg(debug_assertions)]
+        {
+            let simple = cx
+                .debug_bounds("simple-connection-row")
+                .expect("simple row painted");
+            assert!(simple.size.width >= initial.width - gpui_kit::px(40.));
+        }
 
         cx.update(|window, cx| {
             AppState::global(cx).store.lock().settings.view_mode = super::ViewMode::Full;
@@ -1319,10 +1323,13 @@ mod smoke_tests {
             window.draw(cx).clear(cx);
             assert_eq!(window.viewport_size(), initial);
         });
-        let full = cx
-            .debug_bounds("full-connection-row")
-            .expect("full row painted");
-        assert!(full.size.width >= initial.width - gpui_kit::px(40.));
+        #[cfg(debug_assertions)]
+        {
+            let full = cx
+                .debug_bounds("full-connection-row")
+                .expect("full row painted");
+            assert!(full.size.width >= initial.width - gpui_kit::px(40.));
+        }
 
         cx.update(|window, cx| {
             super::open_credential_panel(Some("sample-connection".into()), window, cx);
