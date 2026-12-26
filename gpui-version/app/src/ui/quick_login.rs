@@ -25,6 +25,17 @@ use super::{
 struct QuickLoginWindow(Option<WindowHandle<Root>>);
 impl Global for QuickLoginWindow {}
 
+const ROW_HEIGHT: f32 = 51.;
+const HEADER_HEIGHT: f32 = 56.;
+const FOOTER_HEIGHT: f32 = 36.;
+const LIST_PADDING: f32 = 8.;
+
+fn popup_size(count: usize) -> Size<Pixels> {
+    let chrome = HEADER_HEIGHT + FOOTER_HEIGHT + 2. * LIST_PADDING + 2.;
+    let height = chrome + ROW_HEIGHT * count.clamp(2, 6) as f32;
+    size(px(455.), px(height))
+}
+
 struct Connection {
     id: String,
     name: String,
@@ -137,7 +148,7 @@ pub(crate) fn open(page: WeakEntity<MainPage>, main: &mut Window, cx: &mut App) 
         }
     };
 
-    let bounds = Bounds::centered(None, size(px(455.), px(395.)), cx);
+    let bounds = Bounds::centered(None, popup_size(connections.len()), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions {
@@ -160,10 +171,6 @@ pub(crate) fn open(page: WeakEntity<MainPage>, main: &mut Window, cx: &mut App) 
             scroll: UniformListScrollHandle::new(),
         });
         view.read(cx).focus.clone().focus(window, cx);
-        let weak = view.downgrade();
-        window.on_window_should_close(cx, move |_, cx| {
-            weak.upgrade().is_none_or(|view| !view.read(cx).submitting)
-        });
         cx.new(|cx| Root::new(view, window, cx))
     }) {
         Ok(handle) => cx.set_global(QuickLoginWindow(Some(handle))),
@@ -239,12 +246,12 @@ impl QuickLogin {
             || modifiers.platform
             || modifiers.shift
             || window.has_active_dialog(cx)
-            || self.submitting
         {
             return;
         }
         match event.keystroke.key.as_str() {
             "escape" => window.remove_window(),
+            _ if self.submitting => return,
             "enter" => self.login(window, cx),
             key @ ("up" | "down") if !self.connections.is_empty() => {
                 let index = match (self.selected, key) {
@@ -268,8 +275,8 @@ impl QuickLogin {
         h_flex()
             .id(SharedString::from(item.id.clone()))
             .debug_selector(|| "quick-login-connection".into())
-            .h(px(51.))
-            .mx_2()
+            .w_full()
+            .h(px(ROW_HEIGHT))
             .px_3()
             .gap_3()
             .rounded(px(tokens::R_INNER))
@@ -370,6 +377,75 @@ mod tests {
     use std::sync::Mutex;
 
     #[test]
+    fn quick_login_completion_targets_only_the_originating_popup() {
+        for (fail, reopen) in [(false, false), (true, false), (false, true)] {
+            let mut cx = TestAppContext::build(TestDispatcher::new(0), None);
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                AppState::init(cx);
+                AppState::global(cx).store.lock().credentials = vec![Credential {
+                    id: "fixture".into(),
+                    connection_id: "DEMO".into(),
+                    username: "DEMO_USER".into(),
+                    client: "100".into(),
+                    language: "ZH".into(),
+                    snc_enabled: true,
+                    snc_sso: true,
+                    ..Default::default()
+                }];
+            });
+            let mut page = None;
+            let main = cx.add_window(|window, cx| {
+                let entity = cx.new(|cx| {
+                    MainPage::new(super::super::MasterSecret::new("fixture".into()), window, cx)
+                });
+                page = Some(entity.clone());
+                Root::new(entity, window, cx)
+            });
+            let page = page.unwrap();
+            page.update(&mut cx, |page, _| {
+                page.simulated_launch = Some(if fail {
+                    Err(sap_backend::commands::CommandError::External("offline".into()))
+                } else {
+                    Ok(())
+                });
+            });
+            let open = |cx: &mut TestAppContext| {
+                main.update(cx, |_, window, cx| {
+                    super::open(page.downgrade(), window, cx);
+                    cx.global::<super::QuickLoginWindow>().0.unwrap()
+                }).unwrap()
+            };
+            let popup = open(&mut cx);
+            cx.run_until_parked();
+            cx.simulate_keystrokes(popup.into(), "down");
+            cx.dispatch_keystroke(popup.into(), gpui_kit::Keystroke::parse("enter").unwrap());
+            assert!(cx.update(|cx| page.read(cx).is_logging_in()));
+            let current = if reopen {
+                cx.dispatch_keystroke(popup.into(), gpui_kit::Keystroke::parse("escape").unwrap());
+                assert!(popup.root(&mut cx).is_err());
+                open(&mut cx)
+            } else {
+                popup
+            };
+            cx.run_until_parked();
+            assert!(main.root(&mut cx).is_ok());
+            assert!(!cx.update(|cx| page.read(cx).is_logging_in()));
+            assert_eq!(current.root(&mut cx).is_ok(), fail || reopen);
+            if fail {
+                gpui_kit::AnyWindowHandle::from(current)
+                    .update(&mut cx, |_, window, cx| {
+                        assert!(window.has_active_dialog(cx));
+                        window.close_dialog(cx);
+                    })
+                    .unwrap();
+                cx.simulate_keystrokes(current.into(), "escape");
+                assert!(current.root(&mut cx).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn quick_login_snapshot_filters_hidden_connections_and_preserves_sort_order() {
         let credential = |id: &str, is_favorite, login_count, last_login: Option<i64>| Credential {
             id: id.into(),
@@ -458,10 +534,16 @@ mod tests {
             Root::new(view, window, cx)
         });
         let (_page, view) = views.unwrap();
+        let size = super::popup_size(2);
+        assert!(size.height < super::popup_size(6).height);
+        assert_eq!(super::popup_size(6), super::popup_size(100));
+        cx.simulate_resize(size);
         cx.update(|window, cx| window.draw(cx).clear(cx));
         let row = cx
             .debug_bounds("quick-login-connection")
             .expect("first row painted");
+        assert!(row.size.width >= size.width - gpui_kit::px(20.));
+        assert!((row.left() - (size.width - row.right())).abs() <= gpui_kit::px(1.));
         let position = row.center();
         cx.simulate_click(position, Modifiers::default());
         cx.update(|window, cx| {
@@ -519,7 +601,7 @@ impl Render for QuickLogin {
                 h_flex()
                     .flex_none()
                     .px_4()
-                    .h(px(56.))
+                    .h(px(HEADER_HEIGHT))
                     .gap_2()
                     .border_b_1()
                     .border_color(cx.theme().border)
@@ -541,8 +623,8 @@ impl Render for QuickLogin {
                             .small()
                             .icon(IconName::X)
                             .accessibility_label(t("关闭"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if !this.submitting && !window.has_active_dialog(cx) {
+                            .on_click(cx.listener(|_, _, window, cx| {
+                                if !window.has_active_dialog(cx) {
                                     window.remove_window();
                                 }
                             })),
@@ -552,7 +634,7 @@ impl Render for QuickLogin {
                 v_flex()
                     .flex_1()
                     .min_h_0()
-                    .py_2()
+                    .p(px(LIST_PADDING))
                     .when(count > 0, |body| {
                         body.relative().vertical_scrollbar(&self.scroll).child(list)
                     })
@@ -578,7 +660,7 @@ impl Render for QuickLogin {
                     .flex_none()
                     .justify_between()
                     .px_4()
-                    .h(px(36.))
+                    .h(px(FOOTER_HEIGHT))
                     .border_t_1()
                     .border_color(cx.theme().border)
                     .bg(cx.theme().secondary)

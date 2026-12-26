@@ -184,6 +184,8 @@ pub struct MainPage {
     simple_scroll: UniformListScrollHandle,
     /// 正在登录的凭据 ID（单条登录时卡片按钮显示「登录中…」并禁用）
     logging_in_id: Option<String>,
+    #[cfg(test)]
+    pub(super) simulated_launch: Option<sap_backend::commands::CmdResult<()>>,
     /// 刚复制密码成功的凭据 ID（卡片显示 ✓，1.5s 后清除）
     copied_id: Option<String>,
     /// 分组下拉弹层：系统分组分区折叠状态
@@ -299,6 +301,8 @@ impl MainPage {
             simple_selection: None,
             simple_scroll: UniformListScrollHandle::new(),
             logging_in_id: None,
+            #[cfg(test)]
+            simulated_launch: None,
             copied_id: None,
             collapsed_system: false,
             collapsed_custom: false,
@@ -699,17 +703,32 @@ impl MainPage {
 
         let mp = self.master_password.clone();
 
+        #[cfg(test)]
+        let simulated = self.simulated_launch.take();
         cx.spawn_in(window, async move |this, window| {
             let result = window
                 .background_executor()
-                .spawn(async move { launch_connection(&store, &mp, cred_id) })
+                .spawn(async move {
+                    #[cfg(test)]
+                    if let Some(result) = simulated {
+                        return result;
+                    }
+                    launch_connection(&store, &mp, cred_id)
+                })
                 .await;
 
-            _ = this.update_in(window, |page: &mut Self, window, cx| {
+            // 登录状态由主页面持有，发起请求的快捷窗口可能已经关闭。
+            if this.update(window, |page, cx| {
                 page.logging_in = false;
                 page.logging_in_id = None;
-                let success = result.is_ok();
-                if let Err(e) = result {
+                page.refresh(cx);
+                cx.notify();
+            }).is_err() {
+                return;
+            }
+
+            let show_error = |window: &mut Window, cx: &mut App| {
+                if let Err(e) = &result {
                     super::show_operation_error(
                         window,
                         cx,
@@ -718,9 +737,19 @@ impl MainPage {
                         t("请先检查 SAP 窗口，再核对 GUI 安装和连接设置。"),
                     );
                 }
-                page.refresh(cx);
-                completed(success, window, cx);
+            };
+            // AsyncWindowContext 指向原始窗口，MainPage::update_in 则会选中主窗口。
+            let delivered = window.update(|origin, cx| {
+                show_error(origin, cx);
+                completed(result.is_ok(), origin, cx);
             });
+            if delivered.is_err() && result.is_err() {
+                let _ = this.update_in(window, |_, main, cx| {
+                    #[cfg(windows)]
+                    crate::native_integration::show_main_window(main);
+                    show_error(main, cx);
+                });
+            }
         })
         .detach();
         true
