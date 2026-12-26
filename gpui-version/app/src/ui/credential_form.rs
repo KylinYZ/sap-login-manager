@@ -8,6 +8,7 @@
 //! 布局：根节点 absolute().inset_0() 锚定面板容器（绕过 Entity 边界高度链断裂），
 //! 页签/页脚固定、内容卡片内部滚动 → 小窗口下底栏按钮不会被挤出可视区。
 
+use super::credential_card::custom_icon_character;
 use super::i18n::t;
 use super::MasterSecret;
 use gpui_kit::assets::IconName;
@@ -128,6 +129,7 @@ pub struct CredentialForm {
 
     // 文本输入
     display_name: Entity<InputState>,
+    icon_character: Entity<InputState>,
     system_id: Entity<InputState>,
     connection_id: Entity<InputState>,
     client: Entity<InputState>,
@@ -220,6 +222,12 @@ impl CredentialForm {
                 cx,
                 &e.display_name.clone().unwrap_or_default(),
                 t("自定义别名（可选）"),
+            ),
+            icon_character: new_input(
+                window,
+                cx,
+                e.icon_character.as_deref().unwrap_or_default(),
+                t("留空使用名称首字"),
             ),
             system_id: new_input(window, cx, &e.system_id, t("如 PRD")),
             connection_id: new_input(window, cx, &e.connection_id, t("如 SAP-PRD-100")),
@@ -411,6 +419,10 @@ impl CredentialForm {
                 let v = self.val(&self.display_name, cx);
                 Some(v).filter(|v| !v.is_empty())
             },
+            icon_character: {
+                let value = self.val(&self.icon_character, cx);
+                (!value.is_empty()).then_some(value)
+            },
             sap_gui_path: self.sap_gui_path.clone(),
             uuid: self.service_uuid.clone(),
             snc_enabled: self.snc_enabled,
@@ -431,6 +443,17 @@ impl CredentialForm {
             form.connection_id = form.system_id.clone();
         }
         let mut errors = Vec::new();
+        if form
+            .icon_character
+            .as_deref()
+            .is_some_and(|value| custom_icon_character(value).is_none())
+        {
+            errors.push((
+                "icon_character",
+                "cred",
+                t("图标字符只能填写一个，例如「测」或 Q。"),
+            ));
+        }
         if !valid_client(&form.client) {
             errors.push(("client", "cred", t("集团必须是三位数字，例如 030。")));
         }
@@ -479,6 +502,7 @@ impl CredentialForm {
             self.active_tab = tab;
             self.content_scroll.set_offset(point(px(0.), px(0.)));
             let field = match field {
+                "icon_character" => Some(&self.icon_character),
                 "client" => Some(&self.client),
                 "username" => Some(&self.username),
                 "password" => Some(&self.password),
@@ -496,18 +520,17 @@ impl CredentialForm {
                 .map(|(_, _, message)| *message)
                 .collect::<Vec<_>>()
                 .join("\n");
+            let next_step = if self.field_errors.contains_key("icon_character") {
+                t("请修正标记的字段后重试。")
+            } else {
+                t("请补齐标记的字段后重试。")
+            };
             // 焦点先交给已挂载的错误字段，关闭弹窗后焦点回到该输入框。
             window.on_next_frame(move |window, cx| {
                 if let Some(input) = field {
                     input.update(cx, |input, cx| input.focus(window, cx));
                 }
-                super::show_operation_error(
-                    window,
-                    cx,
-                    t("无法保存连接"),
-                    message,
-                    t("请补齐标记的字段后重试。"),
-                );
+                super::show_operation_error(window, cx, t("无法保存连接"), message, next_step);
             });
             cx.notify();
             return;
@@ -1066,6 +1089,13 @@ impl CredentialForm {
                 None,
                 cx,
             ))
+            .child(Self::render_field(
+                t("图标字符（可选）"),
+                false,
+                Input::new(&self.icon_character),
+                self.field_errors.get("icon_character").map(String::as_str),
+                cx,
+            ))
             .child(Self::render_choice_row(
                 weak,
                 t("环境"),
@@ -1345,6 +1375,7 @@ impl Render for CredentialForm {
             self.subscriptions_done = true;
             let inputs: Vec<(Entity<InputState>, Option<&'static str>)> = vec![
                 (self.display_name.clone(), None),
+                (self.icon_character.clone(), Some("icon_character")),
                 (self.system_id.clone(), Some("system_id")),
                 (self.connection_id.clone(), None),
                 (self.client.clone(), Some("client")),
@@ -1595,6 +1626,65 @@ mod tests {
                 assert_eq!(collected.client, "030");
                 assert_eq!(collected.uuid, "example-service");
                 assert_eq!(collected.password, demo_input);
+            });
+        });
+    }
+
+    #[test]
+    fn invalid_icon_character_prompts_and_retains_input() {
+        let mut cx = TestAppContext::build(TestDispatcher::new(0), None);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            AppState::init(cx);
+        });
+
+        let mut editor = None;
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let main =
+                cx.new(|cx| MainPage::new(MasterSecret::new("demo only".into()), window, cx));
+            let form = cx.new(|cx| {
+                CredentialForm::new(
+                    Some(Credential {
+                        id: "offline-connection".into(),
+                        connection_id: "Example QAS".into(),
+                        icon_character: Some("测".into()),
+                        client: "030".into(),
+                        system_id: "QAS".into(),
+                        app_server: "demo.invalid".into(),
+                        system_number: "00".into(),
+                        ..Credential::default()
+                    }),
+                    MasterSecret::new(String::new()),
+                    main.downgrade(),
+                    window,
+                    cx,
+                )
+            });
+            editor = Some(form.clone());
+            Root::new(form, window, cx)
+        });
+        let editor = editor.expect("credential form created");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            editor.update(cx, |form, cx| {
+                assert_eq!(form.icon_character.read(cx).value().as_str(), "测");
+                form.icon_character
+                    .update(cx, |input, cx| input.set_value("QA", window, cx));
+                form.save(false, window, cx);
+                assert!(form.field_errors.contains_key("icon_character"));
+                assert!(!form.is_saving());
+            });
+            window.simulate_next_frame(cx);
+            assert!(window.has_active_dialog(cx));
+            window.close_dialog(cx);
+            editor.update(cx, |form, cx| {
+                assert_eq!(form.icon_character.read(cx).value().as_str(), "QA");
+                form.icon_character
+                    .update(cx, |input, cx| input.set_value(" Q ", window, cx));
+                assert_eq!(form.collect(cx).icon_character.as_deref(), Some("Q"));
+                form.icon_character
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                assert!(form.collect(cx).icon_character.is_none());
             });
         });
     }

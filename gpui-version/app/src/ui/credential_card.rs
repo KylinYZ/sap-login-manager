@@ -15,6 +15,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use sap_backend::models::Credential;
+use unicode_segmentation::UnicodeSegmentation as _;
 
 use super::main_page::MainPage;
 use super::tokens::env_soft_colors;
@@ -325,11 +326,7 @@ pub fn render_card(
                             .justify_center()
                             .rounded(px(8.))
                             .bg(avatar_bg)
-                            .child(
-                                Icon::new(system_icon(&cred.environment))
-                                    .size_4()
-                                    .text_color(avatar_text_c),
-                            ),
+                            .child(system_avatar(cred, &display_name, px(16.), avatar_text_c)),
                     )
                 })
                 .child(
@@ -542,7 +539,72 @@ pub(super) fn account_width(wide: bool) -> f32 {
     if wide { 138. } else { 80. }
 }
 
-pub(super) fn system_icon(environment: &str) -> IconName {
+pub(super) fn custom_icon_character(value: &str) -> Option<&str> {
+    let value = value.trim();
+    if value.is_empty() || value.chars().any(char::is_control) {
+        return None;
+    }
+    let mut characters = value.graphemes(true);
+    let first = characters.next()?;
+    characters.next().is_none().then_some(first)
+}
+
+fn system_avatar_character<'a>(cred: &'a Credential, display_name: &'a str) -> Option<&'a str> {
+    cred.icon_character
+        .as_deref()
+        .and_then(custom_icon_character)
+        .or_else(|| display_name.trim_start().graphemes(true).next())
+}
+
+pub(super) fn system_avatar(
+    cred: &Credential,
+    display_name: &str,
+    size: Pixels,
+    color: Hsla,
+) -> AnyElement {
+    if let Some(character) = system_avatar_character(cred, display_name) {
+        return div()
+            .text_size(size)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(color)
+            .child(character.to_owned())
+            .into_any_element();
+    }
+
+    Icon::new(system_icon(&cred.environment))
+        .with_size(size)
+        .text_color(color)
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{custom_icon_character, system_avatar_character, Credential};
+
+    #[test]
+    fn system_avatar_character_uses_override_then_display_name() {
+        let legacy: Credential = serde_json::from_str(r#"{"display_name":" 开发系统"}"#).unwrap();
+        assert!(legacy.icon_character.is_none());
+        let name = legacy.display_name.as_deref().unwrap();
+        assert_eq!(system_avatar_character(&legacy, name), Some("开"));
+        assert_eq!(system_avatar_character(&legacy, "QAS"), Some("Q"));
+        assert_eq!(system_avatar_character(&legacy, "  "), None);
+
+        let mut custom = Credential {
+            icon_character: Some("测".into()),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&custom).unwrap();
+        let saved: Credential = serde_json::from_str(&json).unwrap();
+        assert_eq!(system_avatar_character(&saved, "新名称"), Some("测"));
+        custom.icon_character = None;
+        assert_eq!(system_avatar_character(&custom, "新名称"), Some("新"));
+        assert_eq!(custom_icon_character("AB"), None);
+        assert_eq!(custom_icon_character(" é "), Some("é"));
+    }
+}
+
+fn system_icon(environment: &str) -> IconName {
     match environment {
         "production" => IconName::Factory,
         "test" | "development" => IconName::Code,

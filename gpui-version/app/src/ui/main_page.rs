@@ -2794,11 +2794,7 @@ fn render_simple_row(
                 .justify_center()
                 .rounded(px(10.))
                 .bg(env_bg)
-                .child(
-                    Icon::new(credential_card::system_icon(&cred.environment))
-                        .size_5()
-                        .text_color(env_fg),
-                ),
+                .child(credential_card::system_avatar(cred, &name, px(20.), env_fg)),
         )
         .child(
             v_flex()

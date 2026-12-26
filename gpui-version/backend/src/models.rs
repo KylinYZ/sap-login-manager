@@ -84,6 +84,9 @@ pub struct Credential {
     /// 显示名称（自定义别名，为空时使用 connection_id）
     #[serde(default)]
     pub display_name: Option<String>,
+    /// 本地列表图标字符，未设置时取连接显示名称的首字符。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_character: Option<String>,
     /// 本机 SAP GUI 安装对应的 sapshcut.exe。未绑定时跟随应用设置。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sap_gui_path: Option<String>,
