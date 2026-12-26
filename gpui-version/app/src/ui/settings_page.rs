@@ -5,6 +5,8 @@
 //! - 修改主密码：旧密码验证 + 新密码确认（所有凭据重新加密）
 
 use super::i18n::{t, tf};
+use super::tokens::{TS_BASE, TS_LG, TS_MD};
+use super::unlock_page::AuthenticationJob;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -12,7 +14,7 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
-    h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _, WindowExt as _,
+    h_flex, v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -22,7 +24,7 @@ use sap_backend::models::AppSettings;
 
 use crate::state::{self, AppState};
 
-/// 分组标题（Tauri 风格：小图标 + 小标题）
+/// 分组标题采用与主界面标题相同的字号。
 fn group_title(
     icon: IconName,
     title: &str,
@@ -31,21 +33,23 @@ fn group_title(
     h_flex()
         .items_center()
         .gap(px(7.))
+        .pl_1()
         .pt(px(6.))
-        .text_size(px(super::tokens::TS_SM))
+        .text_size(px(TS_LG))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(cx.theme().muted_foreground)
-        .child(Icon::new(icon).size_3())
+        .text_color(cx.theme().foreground)
+        .child(Icon::new(icon).size_4().text_color(cx.theme().primary))
         .child(title.to_string())
 }
 
 /// 设置卡片容器（Tauri set-card 风格）：次级背景 + 边框 + 圆角，行间自动分隔线
 fn card(rows: Vec<AnyElement>, cx: &Context<SettingsPage>) -> impl IntoElement + use<> {
     v_flex()
-        .bg(cx.theme().secondary)
+        .flex_none()
+        .bg(cx.theme().popover)
         .border_1()
         .border_color(cx.theme().border)
-        .rounded(cx.theme().radius)
+        .rounded(cx.theme().radius_lg)
         .children(rows.into_iter().enumerate().map(|(ix, row)| {
             div()
                 .when(ix > 0, |this| {
@@ -59,7 +63,7 @@ fn card(rows: Vec<AnyElement>, cx: &Context<SettingsPage>) -> impl IntoElement +
 fn row_label(
     label: &str,
     desc: Option<&str>,
-    cx: &Context<SettingsPage>,
+    cx: &App,
 ) -> impl IntoElement + use<> {
     v_flex()
         .min_w_0()
@@ -67,15 +71,17 @@ fn row_label(
         .gap(px(2.))
         .child(
             div()
-                .text_size(px(super::tokens::TS_BASE))
+                .text_size(px(TS_MD))
                 .text_color(cx.theme().foreground)
                 .child(label.to_string()),
         )
         .when_some(desc.map(|s| s.to_string()), |this, d| {
             this.child(
                 div()
-                    .text_size(px(super::tokens::TS_XS))
+                    .whitespace_normal()
+                    .text_size(px(TS_BASE))
                     .text_color(super::tokens::text_secondary(cx))
+                    .debug_selector(|| "settings-description".into())
                     .child(d),
             )
         })
@@ -132,7 +138,7 @@ fn choice_row(
         .child(
             Button::new(id)
                 .secondary()
-                .small()
+                .large()
                 .icon(IconName::ChevronDown)
                 .label(current_label)
                 .dropdown_menu(move |menu, _, _| {
@@ -162,6 +168,132 @@ fn choice_row(
         .into_any_element()
 }
 
+#[cfg(windows)]
+fn wake_hotkey_row(settings: &AppSettings, cx: &Context<SettingsPage>) -> AnyElement {
+    let native = AppState::global(cx).native.as_ref();
+    let status = match (settings.wake_hotkey.as_deref(), native) {
+        (_, None) => t("当前不可用"),
+        (None, _) => t("已关闭"),
+        (Some(key), Some(native)) if native.active_wake_hotkey().is_some() => key,
+        (Some(_), _) => t("未生效"),
+    };
+    let initial = settings.wake_hotkey.clone();
+    h_flex()
+        .items_center()
+        .gap_2()
+        .px(px(14.))
+        .py(px(11.))
+        .child(row_label(
+            t("全局唤起快捷键"),
+            Some(t("从其他应用打开快速登录列表，双击连接即可登录。")),
+            cx,
+        ))
+        .child(div().text_size(px(TS_MD)).child(status.to_string()))
+        .child(
+            Button::new("set-wake-hotkey")
+                .outline()
+                .large()
+                .label(t("修改…"))
+                .disabled(native.is_none())
+                .on_click(cx.listener(move |_, _, window, cx| {
+                    let page = cx.entity().downgrade();
+                    open_wake_hotkey_dialog(initial.clone(), window, cx, move |value, cx| {
+                        crate::native_integration::save_wake_hotkey(cx, value)?;
+                        if let Some(page) = page.upgrade() {
+                            page.update(cx, |_, cx| cx.notify());
+                        }
+                        Ok(())
+                    });
+                })),
+        )
+        .into_any_element()
+}
+
+#[cfg(windows)]
+fn open_wake_hotkey_dialog(
+    initial: Option<String>,
+    window: &mut Window,
+    cx: &mut App,
+    save_shortcut: impl Fn(Option<&str>, &mut App) -> Result<(), String> + Clone + 'static,
+) -> Entity<InputState> {
+    let input = cx.new(|cx| {
+        InputState::new(window, cx)
+            .default_value(initial.unwrap_or_default())
+            .placeholder("Ctrl+Shift+S")
+    });
+    let submit = move |value: Option<&str>, window: &mut Window, cx: &mut App| {
+        match save_shortcut(value, cx) {
+            Ok(()) => window.close_dialog(cx),
+            Err(e) => super::show_operation_error(
+                window,
+                cx,
+                t("快捷键设置失败"),
+                e,
+                t("请调整组合键或根据提示排除问题后重试。"),
+            ),
+        }
+    };
+    let field = input.clone();
+    window.open_dialog(cx, move |dialog, _, _| {
+        let input = field.clone();
+        let submit_input = field.clone();
+        let confirm = submit.clone();
+        let save = submit.clone();
+        let disable = submit.clone();
+        dialog
+            .title(t("全局唤起快捷键"))
+            .min_w(px(340.))
+            .on_ok(move |_, window, cx| {
+                let value = submit_input.read(cx).value();
+                confirm(Some(value.as_str()), window, cx);
+                false
+            })
+            .content({
+                let input = input.clone();
+                move |content, _, _| {
+                    content.child(
+                        v_flex()
+                            .gap_3()
+                            .text_size(px(TS_MD))
+                            .child(t("请输入带 Ctrl、Alt 或 Win 的组合键，例如 Ctrl+Shift+S。"))
+                            .child(Input::new(&input)),
+                    )
+                }
+            })
+            .footer(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        Button::new("wake-hotkey-disable")
+                            .outline()
+                            .label(t("关闭快捷键"))
+                            .on_click(move |_, window, cx| disable(None, window, cx)),
+                    )
+                    .child(
+                        Button::new("wake-hotkey-save")
+                            .primary()
+                            .label(t("保存"))
+                            .on_click(move |_, window, cx| {
+                                let value = input.read(cx).value();
+                                save(Some(value.as_str()), window, cx);
+                            }),
+                    ),
+            )
+    });
+    window.defer(cx, {
+        let input = input.clone();
+        move |window, cx| {
+            input.update(cx, |input, cx| {
+                input.focus(window, cx);
+                input.select_all(window, cx);
+            });
+        }
+    });
+    input
+}
+
 pub struct SettingsPage {
     /// SAP Logon 路径输入
     sap_logon_path: Entity<InputState>,
@@ -169,15 +301,15 @@ pub struct SettingsPage {
     _subscription: Subscription,
     /// 整页滚动 handle（滚动条 overlay 读取位置用）
     scroll: ScrollHandle,
+    /// 后台改密等任务持锁时，重绘继续使用上次读到的设置。
+    settings_snapshot: AppSettings,
 }
 
 impl SettingsPage {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = AppState::global(cx).store.clone();
-        let path = {
-            let s = store.lock();
-            s.settings.sap_logon_path.clone().unwrap_or_default()
-        };
+        let settings_snapshot = store.lock().settings.clone();
+        let path = settings_snapshot.sap_logon_path.clone().unwrap_or_default();
 
         let sap_logon_path = cx.new(|cx| {
             InputState::new(window, cx)
@@ -207,15 +339,11 @@ impl SettingsPage {
             sap_logon_path,
             _subscription: subscription,
             scroll: ScrollHandle::new(),
+            settings_snapshot,
         }
     }
 
-    /// 保存单个设置项（读改写整份设置）。返回是否真正落盘成功。
-    ///
-    /// v5 Should #4：只读快照 → 改副本 → 交给 `save_settings`（它内部用
-    /// `mem::replace` 并在失败时回滚）→ 成功后才 notify。此前直接预改 guard，
-    /// 使 `save_settings` 捕获的 old 已是新值，回滚失效；且失败时不 return，
-    /// 调用方照样推成功 toast。
+    /// 只修改本次操作涉及的设置项，保留其他任务已保存的设置。
     fn save_setting(
         &mut self,
         window: &mut Window,
@@ -223,13 +351,7 @@ impl SettingsPage {
         mutate: impl FnOnce(&mut AppSettings),
     ) -> bool {
         let store = AppState::global(cx).store.clone();
-        // 必须先释放 store 锁再调用 save_settings（其内部会再次 lock，同线程重入会死锁）
-        let mut settings = {
-            let s = store.lock();
-            s.settings.clone()
-        };
-        mutate(&mut settings);
-        match settings_cmd::save_settings(&store, settings) {
+        match settings_cmd::update_settings(&store, mutate) {
             Ok(()) => {
                 // 只有保存成功才刷新从 store 派生的 UI（下拉标签等）
                 cx.notify();
@@ -245,13 +367,18 @@ impl SettingsPage {
 
     /// 读取当前设置
     fn settings(&self, cx: &App) -> AppSettings {
-        AppState::global(cx).store.lock().settings.clone()
+        AppState::global(cx)
+            .store
+            .try_lock()
+            .map(|store| store.settings.clone())
+            .unwrap_or_else(|_| self.settings_snapshot.clone())
     }
 }
 
 impl Render for SettingsPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let settings = self.settings(cx);
+        self.settings_snapshot = settings.clone();
 
         // 主题
         let theme_current = match settings.theme.as_str() {
@@ -352,6 +479,7 @@ impl Render for SettingsPage {
         v_flex()
             .absolute()
             .inset_0()
+            .bg(cx.theme().secondary)
             .vertical_scrollbar(&self.scroll)
             .child(
                 v_flex()
@@ -361,10 +489,53 @@ impl Render for SettingsPage {
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
             // 面板内四周留白：卡片不贴左右上边缘
-            .px_3()
+            .px_5()
             .pt_3()
             .gap(px(10.))
-            .pb_3()
+            .pb_5()
+            // === 窗口 ===
+            .child(group_title(IconName::Monitor, t("窗口"), cx))
+            .child(
+                card(
+                    vec![
+                        #[cfg(windows)]
+                        wake_hotkey_row(&settings, cx),
+                        toggle_row(
+                            "set-auto-start",
+                            t("开机自启"),
+                            Some(t("登录 Windows 后自动启动 SAP 登录管理器")),
+                            settings.auto_start,
+                            cx,
+                            |this, window, cx| {
+                                let enable = !this.settings(cx).auto_start;
+                                // 注册表操作失败时不同步保存设置：开关必须与系统事实一致。
+                                if let Err(e) = state::set_auto_start(enable) {
+                                    window.push_notification(
+                                        tf("开机自启设置失败：{e}", &[&e]),
+                                        cx,
+                                    );
+                                    return;
+                                }
+                                this.save_setting(window, cx, |s| s.auto_start = enable);
+                                cx.notify();
+                            },
+                        ),
+                        toggle_row(
+                            "set-minimize-to-tray",
+                            t("最小化到托盘"),
+                            Some(t("最小化时隐藏窗口，从托盘左键唤回")),
+                            settings.minimize_to_tray,
+                            cx,
+                            |this, window, cx| {
+                                let enable = !this.settings(cx).minimize_to_tray;
+                                this.save_setting(window, cx, |s| s.minimize_to_tray = enable);
+                                cx.notify();
+                            },
+                        ),
+                    ],
+                    cx,
+                ),
+            )
             // === 外观 ===
             .child(group_title(IconName::Palette, t("外观"), cx))
             .child(
@@ -404,27 +575,14 @@ impl Render for SettingsPage {
                             ui_lang_current,
                             ui_lang_options,
                             cx,
-                            |_, v, window, cx| {
-                                // 保存设置 + 更新运行时语言 + 全窗口重绘
+                            |this, v, window, cx| {
+                                if !this.save_setting(window, cx, |settings| settings.ui_language = v.clone()) {
+                                    return;
+                                }
                                 crate::ui::i18n::set_lang(&v);
                                 // 重烘焙构造期写入 InputState 的静态文案
                                 // （搜索框占位符不随 refresh 重渲染更新）
                                 super::request_language_refresh(window, cx);
-                                let store = AppState::global(cx).store.clone();
-                                let settings = {
-                                    let mut s = store.lock();
-                                    s.settings.ui_language = v.clone();
-                                    s.settings.clone()
-                                };
-                                if let Err(e) =
-                                    settings_cmd::save_settings(&store, settings)
-                                {
-                                    log::warn!("保存设置失败：{e}");
-                                    window.push_notification(
-                                        tf("设置保存失败：{e}", &[&e.to_string()]),
-                                        cx,
-                                    );
-                                }
                                 window.refresh();
                             },
                         ),
@@ -476,8 +634,8 @@ impl Render for SettingsPage {
                             ))
                             .child(
                                 Button::new("set-change-password")
-                                    .small()
                                     .outline()
+                                    .large()
                                     .label(t("修改…"))
                                     .on_click(cx.listener(|_, _, window, cx| {
                                         // 修改主密码对话框不需要当前主密码（用户重新输入旧密码），
@@ -528,14 +686,14 @@ impl Render for SettingsPage {
                             .py(px(11.))
                             .child(
                                 div()
-                                    .text_size(px(super::tokens::TS_BASE))
+                                    .text_size(px(TS_MD))
                                     .text_color(cx.theme().foreground)
                                     .child(t("SAP Logon 路径")),
                             )
-                            .child(Input::new(&self.sap_logon_path))
+                            .child(Input::new(&self.sap_logon_path).text_size(px(TS_MD)))
                             .child(
                                 div()
-                                    .text_size(px(super::tokens::TS_XS))
+                                    .text_size(px(TS_BASE))
                                     .text_color(cx.theme().muted_foreground)
                                     .child(t("可填 SAP 安装目录（自动定位 saplogon/sapshcut）或 saplogon.exe 完整路径；留空则自动检测。登录与打开 SAP Logon 均以本设置优先。")),
                             )
@@ -572,46 +730,6 @@ impl Render for SettingsPage {
                     cx,
                 ),
             )
-            // === 窗口 ===
-            .child(group_title(IconName::Monitor, t("窗口"), cx))
-            .child(
-                card(
-                    vec![toggle_row(
-                        "set-auto-start",
-                        t("开机自启"),
-                        Some(t("写入 Windows 注册表（当前用户）")),
-                        settings.auto_start,
-                        cx,
-                        |this, window, cx| {
-                            let enable = !this.settings(cx).auto_start;
-                            // 注册表操作失败时不同步保存设置：开关必须与
-                            // 系统事实一致（否则显示已开启而实际不会自启）
-                            if let Err(e) = state::set_auto_start(enable) {
-                                window.push_notification(
-                                    tf("开机自启设置失败：{e}", &[&e]),
-                                    cx,
-                                );
-                                return;
-                            }
-                            this.save_setting(window, cx, |s| s.auto_start = enable);
-                            cx.notify();
-                        },
-                    ),
-                    toggle_row(
-                        "set-minimize-to-tray",
-                        t("最小化到托盘"),
-                        Some(t("最小化时隐藏窗口，从托盘左键唤回")),
-                        settings.minimize_to_tray,
-                        cx,
-                        |this, window, cx| {
-                            let enable = !this.settings(cx).minimize_to_tray;
-                            this.save_setting(window, cx, |s| s.minimize_to_tray = enable);
-                            cx.notify();
-                        },
-                    )],
-                    cx,
-                ),
-            )
         )
     }
 }
@@ -621,24 +739,31 @@ struct ChangePasswordForm {
     old: Entity<InputState>,
     new: Entity<InputState>,
     confirm: Entity<InputState>,
+    submitting: bool,
     saved: bool,
 }
 
-fn pw_field(label: &str, state: &Entity<InputState>, cx: &App) -> impl IntoElement {
+fn pw_field(label: &str, state: &Entity<InputState>, disabled: bool, cx: &App) -> impl IntoElement {
     v_flex()
         .gap_1()
         .child(
             div()
-                .text_size(px(super::tokens::TS_SM))
+                .text_size(px(TS_MD))
                 .text_color(super::tokens::text_secondary(cx))
                 .child(label.to_string()),
         )
-        .child(Input::new(state).mask_toggle())
+        .child(Input::new(state).mask_toggle().disabled(disabled))
 }
 
 impl ChangePasswordForm {
+    fn clear_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for input in [&self.old, &self.new, &self.confirm] {
+            input.update(cx, |state, cx| state.set_value(String::new(), window, cx));
+        }
+    }
+
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saved {
+        if self.saved || self.submitting {
             return;
         }
         // v4 Should #15：改密表单的三份明文也不得裸留在堆上
@@ -662,45 +787,77 @@ impl ChangePasswordForm {
             return;
         }
 
-        let store = AppState::global(cx).store.clone();
-        match auth::change_master_password(&store, old.as_str(), new.as_str()) {
-            Ok(()) => {
-                self.saved = true;
-                // 成功后清空三份明文输入缓冲（失败时保留供用户修改）
-                self.old
-                    .update(cx, |s, cx| s.set_value(String::new(), window, cx));
-                self.new
-                    .update(cx, |s, cx| s.set_value(String::new(), window, cx));
-                self.confirm
-                    .update(cx, |s, cx| s.set_value(String::new(), window, cx));
-                // 离开表单实体的更新后再关闭弹窗并重建解锁页。
-                window.defer(cx, |window, cx| {
-                    window.close_dialog(cx);
-                    if let Some(app) = AppState::global(cx)
-                        .weak_app
-                        .as_ref()
-                        .and_then(WeakEntity::upgrade)
-                    {
-                        app.update(cx, |app, cx| {
-                            app.relock_after_password_change(window, cx);
-                        });
-                    }
-                    window.push_notification(t("主密码已修改，请重新解锁"), cx);
-                });
-            }
-            Err(CommandError::BadMasterPassword) => Self::show_error(
+        if matches!(super::window_finish_state_for(cx, true), super::WindowFinish::Busy) {
+            Self::show_error(
                 window,
                 cx,
-                t("主密码错误").into(),
-                t("请核对输入后重试。"),
-            ),
-            Err(e) => Self::show_error(
-                window,
-                cx,
-                e.to_string(),
-                t("请根据提示排除问题后重试。"),
-            ),
+                t("当前有操作正在进行。").into(),
+                t("请等待操作完成后重试。"),
+            );
+            return;
         }
+
+        let job = AuthenticationJob::begin(cx);
+        let session = AppState::global(cx).main_page.clone();
+        let store = AppState::global(cx).store.clone();
+        self.submitting = true;
+        window.refresh();
+        cx.notify();
+        cx.spawn_in(window, async move |form, window| {
+            let result = window
+                .background_executor()
+                .spawn(async move { auth::change_master_password(&store, old.as_str(), new.as_str()) })
+                .await;
+            drop(job);
+
+            let _ = window.update(|window, cx| {
+                let form = form.upgrade();
+                if let Some(form) = &form {
+                    form.update(cx, |form, cx| {
+                        form.submitting = false;
+                        if result.is_ok() {
+                            form.saved = true;
+                            form.clear_inputs(window, cx);
+                        }
+                        cx.notify();
+                    });
+                }
+                if session != AppState::global(cx).main_page {
+                    return;
+                }
+                window.refresh();
+                match result {
+                    Ok(()) => {
+                        // 即使弹窗已由程序关闭，当前会话仍持有旧密码，必须重新解锁。
+                        if let Some(app) = AppState::global(cx)
+                            .weak_app
+                            .as_ref()
+                            .and_then(WeakEntity::upgrade)
+                        {
+                            if form.is_some() {
+                                window.close_dialog(cx);
+                            }
+                            app.update(cx, |app, cx| app.relock_after_password_change(window, cx));
+                            window.push_notification(t("主密码已修改，请重新解锁"), cx);
+                        }
+                    }
+                    Err(CommandError::BadMasterPassword) if form.is_some() => Self::show_error(
+                        window,
+                        cx,
+                        t("主密码错误").into(),
+                        t("请核对输入后重试。"),
+                    ),
+                    Err(e) if form.is_some() => Self::show_error(
+                        window,
+                        cx,
+                        e.to_string(),
+                        t("请根据提示排除问题后重试。"),
+                    ),
+                    Err(_) => {}
+                }
+            });
+        })
+        .detach();
     }
 
     fn show_error(window: &mut Window, cx: &mut App, message: String, next_step: &'static str) {
@@ -714,18 +871,21 @@ impl Render for ChangePasswordForm {
         let old = self.old.clone();
         let new = self.new.clone();
         let confirm = self.confirm.clone();
+        let submitting = self.submitting;
 
         v_flex()
             .gap_3()
             .pb_2()
             .w_full()
-            .child(pw_field(t("当前主密码"), &old, cx))
-            .child(pw_field(t("新主密码（至少 6 位）"), &new, cx))
-            .child(pw_field(t("再次输入新主密码"), &confirm, cx))
+            .child(pw_field(t("当前主密码"), &old, submitting, cx))
+            .child(pw_field(t("新主密码（至少 6 位）"), &new, submitting, cx))
+            .child(pw_field(t("再次输入新主密码"), &confirm, submitting, cx))
             .child(
                 Button::new("change-pw-confirm")
                     .primary()
-                    .label(t("确认修改"))
+                    .label(if submitting { t("正在修改主密码…") } else { t("确认修改") })
+                    .loading(submitting)
+                    .disabled(submitting)
                     .w_full()
                     .on_click(move |_, window, cx| {
                         if let Some(form) = weak.upgrade() {
@@ -767,16 +927,32 @@ fn open_change_password_dialog(window: &mut Window, cx: &mut App) -> Entity<Chan
             old: old_state,
             new: new_state,
             confirm: confirm_state,
+            submitting: false,
             saved: false,
         }
     });
 
     let dialog_form = form.clone();
-    window.open_dialog(cx, move |dialog, _, _| {
+    window.open_dialog(cx, move |dialog, _, cx| {
         let form = dialog_form.clone();
+        let submitting = form.read(cx).submitting;
         dialog
             .title(t("修改主密码"))
             .min_w(px(340.))
+            .close_button(!submitting)
+            .keyboard(!submitting)
+            .overlay_closable(!submitting)
+            // 防止提交后、重绘前触发旧的关闭操作。
+            .on_cancel({
+                let form = form.clone();
+                move |_, window, cx| {
+                    if form.read(cx).submitting {
+                        return false;
+                    }
+                    form.update(cx, |form, cx| form.clear_inputs(window, cx));
+                    true
+                }
+            })
             // 输入框的回车由表单提交处理，禁止弹窗自行关闭。
             .on_ok(|_, _, _| false)
             .content(move |content, _, _| content.child(form.clone()))
@@ -785,7 +961,7 @@ fn open_change_password_dialog(window: &mut Window, cx: &mut App) -> Entity<Chan
 }
 
 #[cfg(test)]
-mod change_password_tests {
+mod tests {
     use super::open_change_password_dialog;
     use gpui_kit::component::{Root, WindowExt as _};
     use gpui_kit::{
@@ -798,6 +974,95 @@ mod change_password_tests {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             div()
         }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn settings_description_wraps_in_a_narrow_row() {
+        use gpui_kit::component::h_flex;
+        use gpui_kit::{px, size, ParentElement as _, Styled as _};
+
+        struct SampleRow;
+        impl Render for SampleRow {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(super::row_label(
+                        "全局唤起快捷键",
+                        Some("从其他应用唤起窗口并打开命令面板。 The command palette opens when the shortcut is used."),
+                        cx,
+                    ))
+                    .child(div().w(px(145.)).flex_shrink_0().child("Ctrl+Shift+S"))
+            }
+        }
+
+        let mut cx = TestAppContext::build(TestDispatcher::new(0), None);
+        cx.update(gpui_kit::init);
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|_| SampleRow);
+            Root::new(view, window, cx)
+        });
+        let mut description = |width| {
+            cx.simulate_resize(size(px(width), px(450.)));
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.debug_bounds("settings-description").unwrap().size
+        };
+        let wide = description(760.);
+        let narrow = description(430.);
+        assert!(narrow.width <= px(430. - 145.));
+        assert!(narrow.height > wide.height);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wake_hotkey_dialog_keeps_input_after_failure_and_closes_on_success() {
+        use std::{cell::Cell, rc::Rc};
+
+        let submissions = Rc::new(Cell::new(0));
+        let attempts = submissions.clone();
+        let mut cx = TestAppContext::build(TestDispatcher::new(0), None);
+        cx.update(gpui_kit::init);
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|_| EmptyView);
+            Root::new(view, window, cx)
+        });
+        let input = cx.update(|window, cx| {
+            let input = super::open_wake_hotkey_dialog(
+                Some("Ctrl+Shift+S".into()),
+                window,
+                cx,
+                move |value, _| {
+                    assert_eq!(value, Some("Ctrl+Alt+F7"));
+                    attempts.set(attempts.get() + 1);
+                    if attempts.get() == 1 {
+                        return Err("Shortcut already registered".into());
+                    }
+                    Ok(())
+                },
+            );
+            window.draw(cx).clear(cx);
+            input.update(cx, |input, cx| {
+                input.set_value("Ctrl+Alt+F7", window, cx);
+                input.focus(window, cx);
+            });
+            window.draw(cx).clear(cx);
+            input
+        });
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, cx| {
+            assert_eq!(submissions.get(), 1);
+            assert!(window.has_active_dialog(cx));
+            window.close_dialog(cx);
+            assert!(window.has_active_dialog(cx), "editor must stay open");
+            assert_eq!(input.read(cx).value().as_str(), "Ctrl+Alt+F7");
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, cx| {
+            assert_eq!(submissions.get(), 2);
+            assert!(!window.has_active_dialog(cx));
+        });
     }
 
     #[test]

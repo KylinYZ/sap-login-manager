@@ -10,14 +10,41 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
-    v_flex, ActiveTheme as _, Icon,
+    v_flex, ActiveTheme as _, Disableable as _, Icon, WindowExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::{cell::Cell, rc::Rc};
+use zeroize::Zeroizing;
 
 use crate::state::AppState;
-use sap_backend::commands::auth;
-use zeroize::Zeroize as _;
+use sap_backend::commands::{auth, CommandError};
+
+#[derive(Default)]
+struct AuthenticationPending(Rc<Cell<bool>>);
+
+impl Global for AuthenticationPending {}
+
+pub(super) fn authentication_pending(cx: &App) -> bool {
+    cx.try_global::<AuthenticationPending>()
+        .is_some_and(|pending| pending.0.get())
+}
+
+pub(super) struct AuthenticationJob(Rc<Cell<bool>>);
+
+impl AuthenticationJob {
+    pub(super) fn begin(cx: &mut App) -> Self {
+        let flag = cx.default_global::<AuthenticationPending>().0.clone();
+        flag.set(true);
+        Self(flag)
+    }
+}
+
+impl Drop for AuthenticationJob {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
 
 /// 解锁页（含首次设置主密码模式）
 pub struct UnlockPage {
@@ -28,8 +55,7 @@ pub struct UnlockPage {
     password: Entity<InputState>,
     /// 确认密码输入（仅首次设置显示）
     confirm: Entity<InputState>,
-    /// 错误提示
-    error: Option<String>,
+    submitting: bool,
     /// 根视图弱引用（解锁成功后切换路由）
     weak_app: WeakEntity<crate::ui::SapApp>,
 }
@@ -55,21 +81,21 @@ impl UnlockPage {
                 .placeholder(t("确认密码"))
         });
 
-        // Enter 提交；输入变化时清除错误提示
+        // 回车和按钮共用提交入口。
         cx.subscribe_in(
             &password,
             window,
-            |this, _, event, window, cx| match event {
-                InputEvent::PressEnter { .. } => this.submit(window, cx),
-                InputEvent::Change => this.clear_error(cx),
-                _ => {}
+            |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit(window, cx);
+                }
             },
         )
         .detach();
-        cx.subscribe_in(&confirm, window, |this, _, event, window, cx| match event {
-            InputEvent::PressEnter { .. } => this.submit(window, cx),
-            InputEvent::Change => this.clear_error(cx),
-            _ => {}
+        cx.subscribe_in(&confirm, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.submit(window, cx);
+            }
         })
         .detach();
 
@@ -78,77 +104,83 @@ impl UnlockPage {
             is_setup,
             password,
             confirm,
-            error: None,
+            submitting: false,
             weak_app,
         }
     }
 
     /// 提交：首次设置 → 创建主密码；否则 → 校验解锁。
-    /// 所有失败路径显式清零输入缓冲（成功路径 move 进 MasterSecret 由
-    /// 其析构保护）——裸 String 直接弃置会让密码字节滞留堆内存
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let store = AppState::global(cx).store.clone();
-        let mut pw = self.password.read(cx).value().to_string();
+        if authentication_pending(cx) || window.has_active_dialog(cx) {
+            return;
+        }
 
-        if self.is_setup {
-            if pw.is_empty() {
-                pw.zeroize();
-                return self.fail(t("请输入主密码"), cx);
-            }
+        let mut pw = Zeroizing::new(self.password.read(cx).value().to_string());
+        if pw.is_empty() {
+            return self.fail(t("请输入主密码").into(), window, cx);
+        }
+        let is_setup = self.is_setup;
+        if is_setup {
             if pw.chars().count() < 6 {
-                pw.zeroize();
-                return self.fail(t("主密码至少 6 位"), cx);
+                return self.fail(t("主密码至少 6 位").into(), window, cx);
             }
-            let mut cf = self.confirm.read(cx).value().to_string();
-            let same = pw == cf;
-            cf.zeroize();
-            if !same {
-                pw.zeroize();
-                return self.fail(t("两次输入的密码不一致"), cx);
-            }
-            match auth::set_master_password(&store, &pw) {
-                Ok(()) => self.on_unlocked(MasterSecret::new(pw), window, cx),
-                Err(e) => {
-                    pw.zeroize();
-                    self.fail(&e.to_string(), cx)
-                }
-            }
-        } else {
-            if pw.is_empty() {
-                pw.zeroize();
-                return self.fail(t("请输入主密码"), cx);
-            }
-            match auth::verify_master_password(&store, &pw) {
-                Ok(true) => self.on_unlocked(MasterSecret::new(pw), window, cx),
-                Ok(false) => {
-                    pw.zeroize();
-                    self.fail(t("主密码错误"), cx)
-                }
-                Err(e) => {
-                    pw.zeroize();
-                    self.fail(&e.to_string(), cx)
-                }
+            let confirm = Zeroizing::new(self.confirm.read(cx).value().to_string());
+            if pw.as_str() != confirm.as_str() {
+                return self.fail(t("两次输入的密码不一致").into(), window, cx);
             }
         }
-    }
 
-    fn fail(&mut self, msg: &str, cx: &mut Context<Self>) {
-        self.error = Some(msg.to_string());
+        let job = AuthenticationJob::begin(cx);
+        let store = AppState::global(cx).store.clone();
+        self.submitting = true;
         cx.notify();
+        cx.spawn_in(window, async move |this, window| {
+            let result = window
+                .background_executor()
+                .spawn(async move {
+                    let verified = if is_setup {
+                        auth::set_master_password(&store, pw.as_str()).map(|()| true)
+                    } else {
+                        auth::verify_master_password(&store, pw.as_str())
+                    }?;
+                    Ok::<_, CommandError>(verified.then(|| MasterSecret::new(std::mem::take(&mut *pw))))
+                })
+                .await;
+            drop(job);
+
+            let _ = this.update_in(window, |page, window, cx| {
+                page.submitting = false;
+                cx.notify();
+                let Some(app) = page.weak_app.upgrade() else {
+                    return;
+                };
+                let root = app.read(cx);
+                if root.main_page.is_some() || root.unlock_page.entity_id() != cx.entity_id() {
+                    return;
+                }
+                match result {
+                    Ok(Some(pw)) => page.on_unlocked(pw, window, cx),
+                    Ok(None) => page.fail(t("主密码错误").into(), window, cx),
+                    Err(e) => page.fail(e.to_string(), window, cx),
+                }
+            });
+        })
+        .detach();
     }
 
-    fn clear_error(&mut self, cx: &mut Context<Self>) {
-        if self.error.is_some() {
-            self.error = None;
-            cx.notify();
-        }
+    fn fail(&self, message: String, window: &mut Window, cx: &mut Context<Self>) {
+        let title = if self.is_setup {
+            t("创建主密码失败")
+        } else {
+            t("解锁失败")
+        };
+        super::show_operation_error(window, cx, title, message, t("请根据提示排除问题后重试。"));
     }
 
     /// 解锁/创建成功：通知根视图切换到主界面（主密码以受保护类型传递）
     fn on_unlocked(&mut self, password: MasterSecret, window: &mut Window, cx: &mut Context<Self>) {
         // 成功路径同样要清输入缓冲：SapApp 会继续持有本页实体直到下次锁定，
         // 不清空则明文主密码在整个已解锁会话期间驻留 InputState。
-        // InputEvent::Change 的订阅只清错误提示，不会回写密码。
         self.password
             .update(cx, |s, cx| s.set_value(String::new(), window, cx));
         self.confirm
@@ -162,8 +194,8 @@ impl UnlockPage {
     /// input_background() 浅色分支返回 background），与解锁页背景同源、
     /// 边界几乎不可辨（用户反馈"不够明显"）→ 白底 + 边框提升对比；
     /// 深色模式 input_background 已有层次，保持 kit 默认。
-    fn password_input(state: &Entity<InputState>, cx: &Context<Self>) -> Input {
-        let input = Input::new(state).mask_toggle();
+    fn password_input(&self, state: &Entity<InputState>, cx: &Context<Self>) -> Input {
+        let input = Input::new(state).mask_toggle().disabled(self.submitting);
         if cx.theme().is_dark() {
             input
         } else {
@@ -248,26 +280,24 @@ impl Render for UnlockPage {
                                             .gap_2()
                                             .w_full()
                                             .pt_5()
-                                            .child(Self::password_input(&self.password, cx))
+                                            .child(self.password_input(&self.password, cx))
                                             .when(is_setup, |this| {
-                                                this.child(Self::password_input(&self.confirm, cx))
+                                                this.child(self.password_input(&self.confirm, cx))
                                             }),
                                     )
-                                    // 错误提示
-                                    .when_some(self.error.clone(), |this, err| {
-                                        this.child(
-                                            div()
-                                                .text_size(px(super::tokens::TS_BASE))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(cx.theme().danger)
-                                                .child(err),
-                                        )
-                                    })
                                     // 主按钮
                                     .child(
                                         Button::new("submit")
                                             .primary()
-                                            .label(if is_setup { t("创建") } else { t("解锁") })
+                                            .label(if self.submitting {
+                                                t("正在验证…")
+                                            } else if is_setup {
+                                                t("创建")
+                                            } else {
+                                                t("解锁")
+                                            })
+                                            .loading(self.submitting)
+                                            .disabled(self.submitting)
                                             .w_full()
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.submit(window, cx);

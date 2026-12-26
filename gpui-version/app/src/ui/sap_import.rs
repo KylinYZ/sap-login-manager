@@ -573,21 +573,23 @@ impl SapImportPage {
             let result = window
                 .background_executor()
                 .spawn(async move {
-                    if let Some(path) = preview {
+                    let (connections, errors, gui_count) = if let Some(path) = preview {
                         let (connections, errors) =
                             sap_backend::sap_parser::scan_preview_landscape(&path);
                         (connections, errors, 0)
                     } else {
                         sap_backend::sap_parser::discover_sap_logon()
-                    }
+                    };
+                    let saved = store.lock().credentials.clone();
+                    let existing = sap_cmd::landscape_preview(&connections, &saved);
+                    (connections, errors, gui_count, existing)
                 })
                 .await;
 
             _ = this.update_in(window, |page: &mut SapImportPage, window, cx| {
                 page.loading = false;
-                let (conns, errs, gui_count) = result;
+                let (conns, errs, gui_count, existing) = result;
                 page.gui_count = Some(gui_count);
-                let existing = sap_cmd::landscape_preview(&conns, &store.lock().credentials);
                 if !conns.is_empty() || errs.is_empty() {
                     page.table.update(cx, |t, cx| {
                         t.delegate_mut().set_data(conns, existing);

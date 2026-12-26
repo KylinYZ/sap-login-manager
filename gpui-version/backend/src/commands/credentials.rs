@@ -3,6 +3,7 @@ use crate::crypto::{decrypt, decrypt_gcm, derive_key};
 use crate::models::{Credential, Group, StoreData};
 use crate::storage;
 use chrono::Utc;
+use std::collections::HashMap;
 use std::sync::Mutex;
 use uuid::Uuid;
 
@@ -37,6 +38,7 @@ fn ensure_master_password(store: &StoreData, password: &str) -> CmdResult<()> {
 pub fn get_credentials(store: &Mutex<StoreData>) -> CmdResult<Vec<Credential>> {
     let s = store.lock().map_err(poisoned)?;
     let mut creds = s.credentials.clone();
+    drop(s);
     // 排序：收藏优先 → 登录次数降序 → 最后登录时间降序
     creds.sort_by(|a, b| {
         b.is_favorite
@@ -819,9 +821,13 @@ pub fn batch_login(
         )?);
         let enc_version = s.encryption_version;
         let custom_sap_path = s.settings.sap_logon_path.clone();
+        let mut by_id = HashMap::with_capacity(s.credentials.len());
+        for credential in &s.credentials {
+            by_id.entry(credential.id.as_str()).or_insert(credential);
+        }
         let creds: Vec<Credential> = credential_ids
             .iter()
-            .filter_map(|id| s.credentials.iter().find(|c| &c.id == id).cloned())
+            .filter_map(|id| by_id.get(id.as_str()).map(|&credential| credential.clone()))
             .filter(|c| !c.username.is_empty())
             .collect();
         (creds, key, enc_version, custom_sap_path)
@@ -847,9 +853,13 @@ pub fn batch_login(
                 return;
             }
         };
-        for sid in launched_ids {
-            if let Some(c) = s.credentials.iter_mut().find(|c| &c.id == sid) {
-                c.login_count += 1;
+        let mut counts = HashMap::with_capacity(launched_ids.len());
+        for id in launched_ids {
+            *counts.entry(id.as_str()).or_insert(0) += 1;
+        }
+        for c in &mut s.credentials {
+            if let Some(count) = counts.remove(c.id.as_str()) {
+                c.login_count += count;
                 c.last_login_at = Some(now);
             }
         }

@@ -228,9 +228,9 @@ fn main() {
         let startup_notice: Option<String> = if preview_mode() {
             None
         } else {
-            match native_integration::NativeIntegration::new() {
-                Ok(native) => {
-                    let degraded = native.degraded_reason.clone();
+            let wake_hotkey = AppState::global(cx).store.lock().settings.wake_hotkey.clone();
+            match native_integration::NativeIntegration::new(wake_hotkey.as_deref()) {
+                Ok((native, degraded)) => {
                     AppState::global_mut(cx).native = Some(native);
                     degraded.map(|e| tf("全局热键注册失败：{e}。托盘菜单仍可唤回窗口。", &[&e]))
                 }
@@ -311,7 +311,18 @@ pub(crate) fn exit_window(window: &mut Window, cx: &mut App) {
     }
 }
 
+struct ExitStarted;
+impl Global for ExitStarted {}
+
+pub(crate) fn exit_started(cx: &App) -> bool {
+    cx.try_global::<ExitStarted>().is_some()
+}
+
 pub(crate) fn finish_window_exit(window: &mut Window, cx: &mut App) {
+    if exit_started(cx) {
+        return;
+    }
+    cx.set_global(ExitStarted);
     window_state::persist_current_bounds(window, cx);
     cx.quit();
 }

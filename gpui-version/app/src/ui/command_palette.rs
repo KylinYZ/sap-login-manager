@@ -30,64 +30,53 @@ fn modifiers_block_navigation(control: bool, alt: bool, platform: bool, shift: b
 
 /// 子序列模糊匹配评分（None = 不匹配，分数越高越好）
 /// 打分：文本开头命中 +16，词首（分隔符后）+10，连续命中 +8，基础 +1；越靠前额外微加分
-fn fuzzy_score(query: &str, text: &str) -> Option<i64> {
-    let q: Vec<char> = query.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    if q.is_empty() {
+fn fuzzy_score(query: &[char], text: &str) -> Option<i64> {
+    if query.is_empty() {
         return Some(0);
     }
-    if q.len() > t.len() {
-        return None;
-    }
 
+    let mut chars = text.chars().enumerate();
     let mut score: i64 = 0;
-    let mut ti = 0;
-    let mut prev_match: Option<usize> = None;
+    let mut prev_char = None;
+    let mut prev_match = None;
 
-    for (qi, qc) in q.iter().enumerate() {
-        let mut found: Option<usize> = None;
-        let mut j = ti;
-        while j < t.len() {
-            if t[j].eq_ignore_ascii_case(qc) {
-                found = Some(j);
-                break;
+    for qc in query {
+        let (j, ch) = chars.find(|&(_, ch)| {
+            if ch.eq_ignore_ascii_case(qc) {
+                return true;
             }
-            j += 1;
-        }
-        let j = found?;
+            prev_char = Some(ch);
+            false
+        })?;
         score += 1;
         if j == 0 {
             score += 16;
-        } else {
-            let pc = t[j - 1];
-            if pc == ' ' || pc == '-' || pc == '_' || pc == '/' || pc == '.' {
-                score += 10;
-            }
+        } else if matches!(prev_char, Some(' ' | '-' | '_' | '/' | '.')) {
+            score += 10;
         }
         if let Some(p) = prev_match {
             if j == p + 1 {
                 score += 8;
             }
-        }
-        if qi == 0 {
+        } else {
             // 首个字符命中位置越靠前越好
-            score += (t.len() as i64 - j as i64).clamp(0, 20);
+            score += 1 + chars.clone().take(19).count() as i64;
         }
         prev_match = Some(j);
-        ti = j + 1;
+        prev_char = Some(ch);
     }
     Some(score)
 }
 
 /// 单条凭据的最佳匹配分（多字段取最高）
-fn best_score(query: &str, cred: &Credential, group_name: &str) -> Option<i64> {
+fn best_score(query: &[char], cred: &Credential, group_name: &str) -> Option<i64> {
     let display = cred
         .display_name
-        .clone()
+        .as_deref()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| cred.connection_id.clone());
+        .unwrap_or(&cred.connection_id);
     let fields: [&str; 7] = [
-        display.as_str(),
+        display,
         cred.connection_id.as_str(),
         cred.system_id.as_str(),
         cred.username.as_str(),
@@ -125,10 +114,6 @@ pub struct CommandPalette {
     selected_ix: usize,
     /// 主界面弱引用（复用其登录流程）
     main_page: WeakEntity<MainPage>,
-    /// 宿主形态：true = 右侧面板（Ctrl+K/活动栏，Esc 与登录后走
-    /// close_panel_impl）；false = 对话框（全局热键，走 close_dialog）。
-    /// 两者的关闭 API 互为 no-op，不能混用（OCR v1.5.4 审查发现）
-    panel_mode: bool,
     _subscription: Subscription,
     /// 键盘导航拦截器（↑↓/Enter/Esc 先于 Input 的 action 绑定，见 new）
     _interceptor: Subscription,
@@ -139,7 +124,6 @@ pub struct CommandPalette {
 impl CommandPalette {
     pub fn new(
         main_page: WeakEntity<MainPage>,
-        panel_mode: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -203,6 +187,11 @@ impl CommandPalette {
             let Some(palette) = weak_palette.upgrade() else {
                 return;
             };
+            if !palette.read(cx).focus_handle.contains_focused(window, cx)
+                || window.has_active_dialog(cx)
+            {
+                return;
+            }
             let mut handled = false;
             palette.update(cx, |this, cx| {
                 handled = this.handle_key_down(key, window, cx);
@@ -221,7 +210,6 @@ impl CommandPalette {
             matched: Vec::new(),
             selected_ix: 0,
             main_page,
-            panel_mode,
             _subscription: subscription,
             _interceptor: interceptor,
             load_error,
@@ -253,7 +241,7 @@ impl CommandPalette {
                 .collect()
         } else {
             // 多关键词：空格分隔，每个词都需命中至少一个字段
-            let terms: Vec<&str> = q.split_whitespace().collect();
+            let terms: Vec<Vec<char>> = q.split_whitespace().map(|term| term.chars().collect()).collect();
             let mut scored: Vec<(i64, usize)> = self
                 .credentials
                 .iter()
@@ -287,11 +275,7 @@ impl CommandPalette {
         if let Some(page) = self.main_page.upgrade() {
             page.update(cx, |p, cx| p.login(cred_id, window, cx));
         }
-        if self.panel_mode {
-            super::request_close_command_palette(cx);
-        } else {
-            window.close_dialog(cx);
-        }
+        super::request_close_command_palette(cx);
     }
 
     /// 面板键盘导航（由 App::intercept_keystrokes 驱动，见 new）；
@@ -313,13 +297,7 @@ impl CommandPalette {
                 true
             }
             "escape" => {
-                // 关闭 API 按宿主形态分流：close_dialog 对面板宿主是
-                // no-op（同 sap_import.rs:467 记录的坑），反之亦然
-                if self.panel_mode {
-                    super::request_close_command_palette(cx);
-                } else {
-                    window.close_dialog(cx);
-                }
+                super::request_close_command_palette(cx);
                 true
             }
             _ => false,
@@ -359,7 +337,6 @@ impl CommandPalette {
         let cred_id = cred.id.clone();
         let was_selected = selected;
         let hover_bg = cx.theme().secondary;
-        let panel_mode = self.panel_mode;
 
         h_flex()
             .id(format!("palette-row-{}", cred.id))
@@ -378,11 +355,7 @@ impl CommandPalette {
                     if let Some(page) = main_page.upgrade() {
                         page.update(cx, |p, cx| p.login(cred_id.clone(), window, cx));
                     }
-                    if panel_mode {
-                        super::request_close_command_palette(cx);
-                    } else {
-                        window.close_dialog(cx);
-                    }
+                    super::request_close_command_palette(cx);
                 } else if let Some(this) = weak_palette.upgrade() {
                     this.update(cx, |this, cx| {
                         this.selected_ix = ix;
@@ -501,24 +474,6 @@ impl Render for CommandPalette {
                     }),
             )
     }
-}
-
-/// 打开命令面板（Ctrl+K / 全局热键 / 菜单入口）
-pub fn open_command_palette_dialog(
-    main_page: WeakEntity<MainPage>,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    // 面板每次打开重建：数据与「最近使用」保持最新
-    let palette = cx.new(|cx| CommandPalette::new(main_page, false, window, cx));
-    let palette_for_content = palette.clone();
-
-    window.open_dialog(cx, move |dialog, _, _| {
-        dialog.title(t("命令面板")).min_w(px(400.)).content({
-            let palette = palette_for_content.clone();
-            move |content, _, _| content.child(palette.clone())
-        })
-    });
 }
 
 #[cfg(test)]

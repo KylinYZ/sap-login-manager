@@ -91,62 +91,62 @@ fn customize_theme_defaults(cx: &mut App) {
     }
     let theme = Theme::global_mut(cx);
 
-    // Match the approved workspace mockup. Control outlines are stronger than dividers.
+    // 窗口底色与侧栏分层，蓝色用于主操作和选中态。
     let light = std::rc::Rc::make_mut(&mut theme.light_theme);
     light.colors.background = Some("#FFFFFF".into());
     light.colors.popover = Some("#FFFFFF".into());
-    light.colors.secondary = Some("#F6F8FC".into());
-    light.colors.sidebar = Some("#FFFFFF".into());
+    light.colors.secondary = Some("#F5F5F7".into());
+    light.colors.sidebar = Some("#F0F3F9".into());
     light.colors.title_bar = Some("#FFFFFF".into());
-    light.colors.title_bar_border = Some("#E2E8F0".into());
-    light.colors.foreground = Some("#17283D".into());
-    light.colors.muted_foreground = Some("#596B80".into());
-    light.colors.border = Some("#E2E8F0".into());
+    light.colors.title_bar_border = Some("#E5E5EA".into());
+    light.colors.foreground = Some("#1D1D1F".into());
+    light.colors.muted_foreground = Some("#62636B".into());
+    light.colors.border = Some("#E5E5EA".into());
     light.colors.input = Some("#73849A".into());
     light.colors.ring = Some("#366DCF".into());
-    light.colors.table_head = Some("#F6F8FC".into());
-    light.colors.table_head_foreground = Some("#596B80".into());
-    light.colors.list_active = Some("#EFF5FF".into());
+    light.colors.table_head = Some("#F5F5F7".into());
+    light.colors.table_head_foreground = Some("#62636B".into());
+    light.colors.list_active = Some("#E6F1FF".into());
     light.colors.list_active_border = Some("#90B6F7".into());
     light.colors.danger = Some("#B52736".into());
     light.colors.success = Some("#126C68".into());
     light.colors.warning = Some("#935210".into());
-    light.colors.primary = Some("#1957CE".into());
-    light.colors.primary_hover = Some("#1443A3".into());
-    light.colors.primary_active = Some("#113784".into());
+    light.colors.primary = Some("#0067DC".into());
+    light.colors.primary_hover = Some("#005AC5".into());
+    light.colors.primary_active = Some("#004EA8".into());
     light.colors.primary_foreground = Some("#FFFFFF".into());
     light.colors.switch = Some("#73849A".into());
     light.font_family = Some("Microsoft YaHei".into());
-    light.radius = Some(8);
-    light.radius_lg = Some(12);
+    light.radius = Some(9);
+    light.radius_lg = Some(14);
 
     let dark = std::rc::Rc::make_mut(&mut theme.dark_theme);
-    dark.colors.background = Some("#182132".into());
-    dark.colors.popover = Some("#182132".into());
-    dark.colors.secondary = Some("#121A29".into());
-    dark.colors.sidebar = Some("#182132".into());
-    dark.colors.title_bar = Some("#182132".into());
-    dark.colors.title_bar_border = Some("#354156".into());
+    dark.colors.background = Some("#232428".into());
+    dark.colors.popover = Some("#232428".into());
+    dark.colors.secondary = Some("#191A1E".into());
+    dark.colors.sidebar = Some("#1C1D22".into());
+    dark.colors.title_bar = Some("#232428".into());
+    dark.colors.title_bar_border = Some("#393A40".into());
     dark.colors.foreground = Some("#F0F4FB".into());
     dark.colors.muted_foreground = Some("#A8B6C9".into());
-    dark.colors.border = Some("#354156".into());
+    dark.colors.border = Some("#393A40".into());
     dark.colors.input = Some("#8898AF".into());
     dark.colors.ring = Some("#7EAAED".into());
-    dark.colors.table_head = Some("#121A29".into());
+    dark.colors.table_head = Some("#191A1E".into());
     dark.colors.table_head_foreground = Some("#A8B6C9".into());
-    dark.colors.list_active = Some("#203656".into());
+    dark.colors.list_active = Some("#253F62".into());
     dark.colors.list_active_border = Some("#508AD7".into());
     dark.colors.danger = Some("#FF909A".into());
     dark.colors.success = Some("#63D7CC".into());
     dark.colors.warning = Some("#FFD693".into());
-    dark.colors.primary = Some("#2E6BE6".into());
+    dark.colors.primary = Some("#096BE1".into());
     dark.colors.primary_hover = Some("#2358C4".into());
     dark.colors.primary_active = Some("#194797".into());
     dark.colors.primary_foreground = Some("#FFFFFF".into());
     dark.colors.switch = Some("#697B94".into());
     dark.font_family = Some("Microsoft YaHei".into());
-    dark.radius = Some(8);
-    dark.radius_lg = Some(12);
+    dark.radius = Some(9);
+    dark.radius_lg = Some(14);
 
     // 通知弹窗（toast）移至右下角：kit 默认 TopRight 出现在窗口顶部，
     // 382px 宽的 toast 会盖住面板标题（如"分组管理"，用户反馈截图）。

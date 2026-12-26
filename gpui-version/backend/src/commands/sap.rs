@@ -5,6 +5,7 @@ use crate::sap_parser;
 use crate::sap_scripting::{RunLog, ScriptError, ScriptSessions, SessionIdentity};
 use crate::storage;
 use chrono::Utc;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 use uuid::Uuid;
@@ -423,15 +424,23 @@ pub fn landscape_status(conn: &SapConnection, credentials: &[Credential]) -> Lan
     if existing {
         return LandscapeStatus::Existing;
     }
-    let has_target = match target.target {
+    new_landscape_status(&target, &draft.client, conn.unresolved_reference)
+}
+
+fn new_landscape_status(
+    target: &LandscapeEndpoint,
+    client: &str,
+    unresolved_reference: bool,
+) -> LandscapeStatus {
+    let has_target = match &target.target {
         LandscapeTarget::Direct { host, instance } => {
             !host.is_empty() && instance.len() == 2 && instance.bytes().all(|b| b.is_ascii_digit())
         }
         LandscapeTarget::LoadBalancing { host, group, .. } => !host.is_empty() && !group.is_empty(),
     };
-    let valid_client = draft.client.is_empty()
-        || (draft.client.len() == 3 && draft.client.bytes().all(|b| b.is_ascii_digit()));
-    if has_target && valid_client && !conn.unresolved_reference {
+    let valid_client = client.is_empty()
+        || (client.len() == 3 && client.bytes().all(|b| b.is_ascii_digit()));
+    if has_target && valid_client && !unresolved_reference {
         LandscapeStatus::New
     } else {
         LandscapeStatus::Incomplete
@@ -441,8 +450,23 @@ pub fn landscape_status(conn: &SapConnection, credentials: &[Credential]) -> Lan
 pub fn landscape_preview(
     connections: &[SapConnection],
     credentials: &[Credential],
-) -> std::collections::HashMap<LandscapeRowKey, LandscapeStatus> {
-    use std::collections::{HashMap, HashSet};
+) -> HashMap<LandscapeRowKey, LandscapeStatus> {
+    let mut by_uuid: HashMap<String, Vec<(&Credential, LandscapeEndpoint)>> = HashMap::new();
+    let mut clients_by_target: HashMap<LandscapeEndpoint, HashSet<&str>> = HashMap::new();
+    let mut clients_without_uuid: HashMap<LandscapeEndpoint, HashSet<&str>> = HashMap::new();
+    for saved in credentials {
+        let target = LandscapeEndpoint::from(saved);
+        clients_by_target
+            .entry(target.clone())
+            .or_default()
+            .insert(&saved.client);
+        if saved.uuid.is_empty() {
+            clients_without_uuid.entry(target).or_default().insert(&saved.client);
+        } else {
+            by_uuid.entry(saved.uuid.to_ascii_lowercase()).or_default().push((saved, target));
+        }
+    }
+
     let keys: Vec<_> = connections.iter().map(landscape_row_key).collect();
     let mut identities: HashMap<&str, &LandscapeRowKey> = HashMap::new();
     let mut conflicts = HashSet::new();
@@ -455,14 +479,31 @@ pub fn landscape_preview(
             conflicts.insert(key.uuid.as_str());
         }
     }
-    connections
-        .iter()
-        .zip(keys.iter())
+    connections.iter().zip(&keys)
         .map(|(connection, key)| {
             let status = if conflicts.contains(key.uuid.as_str()) {
                 LandscapeStatus::SourceConflict
             } else {
-                landscape_status(connection, credentials)
+                // Only source conflict detection trims UUID whitespace. Saved matches retain it.
+                let uuid = connection.uuid.as_deref().unwrap_or_default();
+                let same_uuid = (!uuid.is_empty())
+                    .then(|| by_uuid.get(&uuid.to_ascii_lowercase()))
+                    .flatten();
+                let conflict = same_uuid.and_then(|entries| {
+                    entries.iter().find(|(saved, target)| {
+                        target != &key.target || (!key.client.is_empty() && key.client != saved.client)
+                    })
+                });
+                let candidates = if uuid.is_empty() { &clients_by_target } else { &clients_without_uuid };
+                if let Some((saved, _)) = conflict {
+                    LandscapeStatus::Conflict { saved_target: landscape_target_summary(saved) }
+                } else if same_uuid.is_some() || candidates.get(&key.target).is_some_and(|clients| {
+                    key.client.is_empty() || clients.contains(key.client.as_str())
+                }) {
+                    LandscapeStatus::Existing
+                } else {
+                    new_landscape_status(&key.target, &key.client, key.unresolved_reference)
+                }
             };
             (key.clone(), status)
         })
@@ -629,6 +670,33 @@ mod discovery_import_tests {
             landscape_status(&other_client, &[saved]),
             LandscapeStatus::Conflict { .. }
         ));
+    }
+
+    #[test]
+    fn indexed_preview_preserves_legacy_matching_and_conflict_priority() {
+        let saved = [
+            landscape_draft(&connection("LEGACY", "one.example.invalid", Some("030"))),
+            landscape_draft(&connection("legacy", "two.example.invalid", Some("000"))),
+            landscape_draft(&connection("", "one.example.invalid", Some("030"))),
+            landscape_draft(&connection(" padded ", "three.example.invalid", None)),
+        ];
+        let variants = [
+            connection("legacy", "one.example.invalid", Some("030")),
+            connection("legacy", "two.example.invalid", None),
+            connection("", "one.example.invalid", None),
+            connection("", "one.example.invalid", Some("000")),
+            connection("new", "one.example.invalid", Some("030")),
+            connection("padded", "three.example.invalid", None),
+            connection(" padded ", "three.example.invalid", None),
+        ];
+        for conn in &variants {
+            let preview = landscape_preview(std::slice::from_ref(conn), &saved);
+            assert_eq!(preview[&landscape_row_key(conn)], landscape_status(conn, &saved));
+        }
+        let preview = landscape_preview(&variants[..2], &saved);
+        for conn in &variants[..2] {
+            assert_eq!(preview[&landscape_row_key(conn)], LandscapeStatus::SourceConflict);
+        }
     }
 
     #[test]

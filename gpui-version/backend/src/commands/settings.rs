@@ -13,16 +13,24 @@ pub fn get_settings(store: &Mutex<StoreData>) -> CmdResult<AppSettings> {
     Ok(s.settings.clone())
 }
 
-/// 保存设置。
+/// 在一次持锁操作中更新设置字段并持久化。
 /// 注意：开机自启由 UI 层（app crate）负责同步 Windows 注册表，
 /// 此处仅持久化设置。
-pub fn save_settings(store: &Mutex<StoreData>, settings: AppSettings) -> CmdResult<()> {
+pub fn update_settings(
+    store: &Mutex<StoreData>,
+    update: impl FnOnce(&mut AppSettings),
+) -> CmdResult<()> {
     let mut s = store.lock().map_err(poisoned)?;
-    let old = std::mem::replace(&mut s.settings, settings);
+    let old = s.settings.clone();
+    update(&mut s.settings);
     // 持久化失败则回滚内存，避免内存/磁盘分叉
     if let Err(e) = storage::save_store(&s) {
         s.settings = old;
         return Err(e.into());
     }
     Ok(())
+}
+
+pub fn save_settings(store: &Mutex<StoreData>, settings: AppSettings) -> CmdResult<()> {
+    update_settings(store, |current| *current = settings)
 }

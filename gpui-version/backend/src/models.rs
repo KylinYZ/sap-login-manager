@@ -196,6 +196,9 @@ pub enum ViewMode {
 pub struct AppSettings {
     pub auto_start: bool,
     pub minimize_to_tray: bool,
+    /// 缺省沿用旧版快捷键，显式 null 表示关闭。
+    #[serde(default = "default_wake_hotkey")]
+    pub wake_hotkey: Option<String>,
     /// 保留供旧版本读取，当前版本关窗始终保留会话。
     pub close_to_tray: bool,
     pub default_language: String,
@@ -241,6 +244,10 @@ pub struct AppSettings {
     pub hidden_in_simple: Vec<String>,
 }
 
+fn default_wake_hotkey() -> Option<String> {
+    Some("Ctrl+Shift+S".into())
+}
+
 fn default_batch_interval() -> u32 {
     2
 }
@@ -262,6 +269,7 @@ impl Default for AppSettings {
         Self {
             auto_start: false,
             minimize_to_tray: false,
+            wake_hotkey: default_wake_hotkey(),
             close_to_tray: true,
             default_language: "ZH".to_string(),
             sap_logon_path: None,
@@ -355,6 +363,20 @@ impl std::fmt::Debug for StoreData {
 #[cfg(test)]
 mod tests {
     use super::AppSettings;
+
+    #[test]
+    fn legacy_settings_keep_default_wake_hotkey_and_explicit_off_round_trips() {
+        let mut old = serde_json::to_value(AppSettings::default()).unwrap();
+        old.as_object_mut().unwrap().remove("wake_hotkey");
+        let mut settings: AppSettings = serde_json::from_value(old).unwrap();
+        assert_eq!(settings.wake_hotkey.as_deref(), Some("Ctrl+Shift+S"));
+
+        settings.wake_hotkey = None;
+        let saved = serde_json::to_value(settings).unwrap();
+        assert_eq!(saved.get("wake_hotkey"), Some(&serde_json::Value::Null));
+        let reopened: AppSettings = serde_json::from_value(saved).unwrap();
+        assert_eq!(reopened.wake_hotkey, None);
+    }
 
     #[test]
     fn legacy_unlock_settings_are_ignored() {

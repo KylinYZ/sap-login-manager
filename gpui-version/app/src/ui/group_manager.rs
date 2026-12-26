@@ -34,18 +34,13 @@ fn refresh_main(weak: &WeakEntity<MainPage>, cx: &mut App) {
 /// 再次点击已默认的分组即取消（回到启动时打开全部分组）。
 fn set_default_group(gid: &str, window: &mut Window, cx: &mut App) {
     let store = AppState::global(cx).store.clone();
-    // v4 Should #7：只读快照，不预改 guard —— 否则 save_settings 捕获的 old
-    // 已经是新值，持久化失败时「回滚」回滚的是新值，磁盘/内存分叉且 UI 假成功
-    let mut settings = {
-        let s = store.lock();
-        s.settings.clone()
-    };
-    settings.default_group = if settings.default_group == gid {
-        String::new()
-    } else {
-        gid.to_string()
-    };
-    if let Err(e) = sap_backend::commands::settings::save_settings(&store, settings) {
+    if let Err(e) = sap_backend::commands::settings::update_settings(&store, |settings| {
+        settings.default_group = if settings.default_group == gid {
+            String::new()
+        } else {
+            gid.to_string()
+        };
+    }) {
         window.push_notification(tf("保存设置失败：{e}", &[&e.to_string()]), cx);
         return;
     }

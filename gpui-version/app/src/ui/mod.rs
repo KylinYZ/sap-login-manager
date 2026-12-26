@@ -10,6 +10,7 @@ pub mod group_manager;
 pub mod i18n;
 pub mod main_page;
 mod panels;
+mod quick_login;
 pub mod sap_import;
 mod sapconfig_page;
 pub mod script_library;
@@ -110,8 +111,7 @@ pub(crate) fn request_drill_to_group(group_id: String, cx: &mut App) {
 /// 关闭面板宿主中的命令面板（Esc / 登录后）
 ///
 /// 面板宿主上 `window.close_dialog` 是 no-op（同 sap_import.rs:467 记录的
-/// 坑），必须经根视图 close_panel_impl；调用方以 panel_mode 把关，仅在
-/// 面板确为命令面板时进入本函数
+/// 坑），必须经根视图 close_panel_impl，仅关闭当前命令面板。
 pub(crate) fn request_close_command_palette(cx: &mut App) {
     if let Some(app) = AppState::global(cx)
         .weak_app
@@ -245,6 +245,10 @@ pub struct SapApp {
     _appearance_sub: Subscription,
     workspace_visible: bool,
     _main_observer: Option<Subscription>,
+    #[cfg(windows)]
+    _native_events: Task<()>,
+    #[cfg(windows)]
+    _upgrade_requests: Option<Task<()>>,
 }
 
 impl SapApp {
@@ -261,14 +265,15 @@ impl SapApp {
         let unlock_page =
             cx.new(|cx| unlock_page::UnlockPage::new(is_setup, weak_app, window, cx));
 
-        // 托盘 / 全局热键事件轮询泵（150ms，桥接原生 channel 事件到 GPUI 主循环）
         #[cfg(windows)]
-        crate::native_integration::start_event_pump(window, cx);
+        let _native_events = crate::native_integration::start_event_pump(window, cx);
 
         #[cfg(windows)]
-        if !crate::preview_mode() && !cfg!(test) {
-            crate::upgrade_exit::listen(window, cx);
-        }
+        let _upgrade_requests = if !crate::preview_mode() && !cfg!(test) {
+            crate::upgrade_exit::listen(window, cx)
+        } else {
+            None
+        };
 
         // 根视图弱引用：供子视图直接打开面板（绕过 action 焦点链）
         AppState::global_mut(cx).weak_app = Some(cx.entity().downgrade());
@@ -296,6 +301,10 @@ impl SapApp {
             _appearance_sub,
             workspace_visible: false,
             _main_observer: None,
+            #[cfg(windows)]
+            _native_events,
+            #[cfg(windows)]
+            _upgrade_requests,
         }
     }
 
@@ -392,6 +401,7 @@ impl SapApp {
         self.panel_kind = None;
         self.search_input = None;
         AppState::global_mut(cx).main_page = None;
+        quick_login::close_on_lock(cx);
 
         let weak_app = cx.entity().downgrade();
         self.unlock_page = cx.new(|cx| unlock_page::UnlockPage::new(false, weak_app, window, cx));
@@ -450,20 +460,11 @@ impl SapApp {
             .into_any_element()
     }
 
-    /// 标题栏 chrome 行（classic 标题栏与 island 顶部细行共用）：
-    /// `[返回按钮?] [搜索框?] [拖拽区] [窗控三键]`
-    ///
-    /// 不用组件库 TitleBar：其窗口控制按钮渲染在最右且不可插入自定义按钮。
-    /// 拖拽区与窗口控制按钮声明 window_control_area，交给系统按原生
-    /// 标题栏处理（拖动、双击最大化、Snap、Alt+F4 等行为全部保留）。
-    ///
-    /// `locked`：锁定态精简模式——无搜索框/返回按钮，只保留拖拽区 + 三键。
-    /// `show_back`：仅 classic 面板态为 true（island 面板态的返回按钮在
-    /// 内容岛 header，见 render_panel_header）。
-    /// 搜索在连接工作区内，窗口栏保留拖动和系统按钮。
-    fn render_title_bar(&self, cx: &Context<Self>, panel_title: Option<String>) -> AnyElement {
+    /// 宽窗口显示常用操作，窄窗口为拖动和原生窗控留出空间。
+    fn render_title_bar(&self, window: &Window, cx: &Context<Self>, panel_title: Option<String>) -> AnyElement {
+        let roomy = window.viewport_size().width >= px(740.);
         let has_panel = panel_title.is_some();
-        let mode = AppState::global(cx).store.lock().settings.view_mode;
+        let mode = self.main_page.as_ref().map_or(ViewMode::Full, |page| page.read(cx).view_mode());
         h_flex()
             .flex_none()
             .h(px(52.))
@@ -508,12 +509,37 @@ impl SapApp {
                     ViewMode::Full => (ViewMode::Simple, t("精简模式"), IconName::List),
                     ViewMode::Simple => (ViewMode::Full, t("完全模式"), IconName::LayoutGrid),
                 };
-                row.child(
+                row.when(roomy, |row| {
+                    row.child(
+                        Button::new("title-quick-login")
+                            .ghost()
+                            .icon(IconName::Zap)
+                            .label(t("快速登录"))
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                if let Some(page) = &app.main_page {
+                                    quick_login::open(page.downgrade(), window, cx);
+                                }
+                            })),
+                    )
+                })
+                .child(
+                    Button::new("title-settings")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Settings)
+                        .tooltip(t("设置"))
+                        .when(roomy, |button| button.label(t("设置")))
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            app.open_settings(&OpenSettings, window, cx);
+                        })),
+                )
+                .child(
                     Button::new("switch-mode")
                         .small()
                         .ghost()
                         .icon(icon)
-                        .label(label)
+                        .tooltip(label)
+                        .when(roomy, |button| button.label(label))
                         .on_click(
                             cx.listener(move |app, _, window, cx| app.set_mode(next, window, cx)),
                         ),
@@ -653,7 +679,7 @@ impl SapApp {
         self.open_panel(t("关于"), "about", panel.into(), window, cx);
     }
 
-    /// 命令面板（Ctrl+K / 全局热键唤起）
+    /// 命令面板（Ctrl+K）
     pub(crate) fn open_command_palette(
         &mut self,
         _: &OpenCommandPalette,
@@ -664,7 +690,7 @@ impl SapApp {
             return;
         };
         let palette = cx.new(|cx| {
-            command_palette::CommandPalette::new(main_page.downgrade(), true, window, cx)
+            command_palette::CommandPalette::new(main_page.downgrade(), window, cx)
         });
         self.open_panel(t("命令面板"), "cmd", palette.into(), window, cx);
     }
@@ -763,9 +789,7 @@ impl SapApp {
         let (Some(page), Some(search)) = (self.main_page.clone(), self.search_input.clone()) else {
             return;
         };
-        if self.active_panel.is_some()
-            || AppState::global(cx).store.lock().settings.view_mode != ViewMode::Full
-        {
+        if self.active_panel.is_some() || self.main_page.as_ref().is_some_and(|page| page.read(cx).view_mode() != ViewMode::Full) {
             return;
         }
         let mods = &event.keystroke.modifiers;
@@ -833,10 +857,13 @@ impl SapApp {
     }
 
     fn finish_is_busy(&self, cx: &App, wait_for_login: bool) -> bool {
-        self.import_is_committing(cx)
+        unlock_page::authentication_pending(cx)
+            || self.import_is_committing(cx)
             || self.active_form().is_some_and(|form| form.read(cx).is_saving())
-            || (wait_for_login
-                && self.main_page.as_ref().is_some_and(|page| page.read(cx).is_logging_in()))
+            || self.main_page.as_ref().is_some_and(|page| {
+                let page = page.read(cx);
+                page.is_saving_list_change() || (wait_for_login && page.is_logging_in())
+            })
     }
 
     fn has_unsaved_credential(&self, cx: &App) -> bool {
@@ -861,12 +888,12 @@ impl SapApp {
 
     fn set_mode(&mut self, mode: ViewMode, window: &mut Window, cx: &mut Context<Self>) {
         let store = AppState::global(cx).store.clone();
-        let mut settings = store.lock().settings.clone();
-        if settings.view_mode == mode {
+        if store.lock().settings.view_mode == mode {
             return;
         }
-        settings.view_mode = mode;
-        if let Err(error) = sap_backend::commands::settings::save_settings(&store, settings) {
+        if let Err(error) = sap_backend::commands::settings::update_settings(&store, |settings| {
+            settings.view_mode = mode;
+        }) {
             show_operation_error(
                 window,
                 cx,
@@ -877,6 +904,7 @@ impl SapApp {
             return;
         }
         if let Some(main) = self.main_page.as_ref() {
+            main.update(cx, |page, cx| page.refresh(cx));
             main.focus_handle(cx).focus(window, cx);
         }
         cx.notify();
@@ -944,6 +972,11 @@ impl SapApp {
                         .item(app_item(&app, t("命令面板"), |app, window, cx| {
                             app.open_command_palette(&OpenCommandPalette, window, cx)
                         }))
+                        .item(app_item(&app, t("快速登录"), |app, window, cx| {
+                            if let Some(page) = app.main_page.as_ref() {
+                                quick_login::open(page.downgrade(), window, cx);
+                            }
+                        }))
                         .item(app_item(
                             &app,
                             t("个人备份与旧格式"),
@@ -976,6 +1009,9 @@ impl SapApp {
             })
     }
 }
+
+#[cfg(windows)]
+pub(crate) use quick_login::open as open_quick_login;
 
 pub(super) fn request_discovery(window: &mut Window, cx: &mut App) {
     if let Some(app) = AppState::global(cx)
@@ -1102,21 +1138,15 @@ impl Render for SapApp {
         // 已转发），不再需要应用层手动 render_dialog_layer / render_notification_layer
 
         use crate::window_state::{self, WindowLayout};
-        let layout = if self.main_page.is_none() {
-            WindowLayout::Locked
-        } else if self.active_panel.is_some() {
-            WindowLayout::Panel
-        } else {
-            let store = AppState::global(cx).store.lock();
-            match store.settings.view_mode {
-                ViewMode::Full => WindowLayout::Full,
-                ViewMode::Simple => WindowLayout::Compact {
-                    visible: store
-                        .credentials
-                        .iter()
-                        .filter(|item| !store.settings.hidden_in_simple.contains(&item.id))
-                        .count(),
-                },
+        let layout = match self.main_page.as_ref() {
+            None => WindowLayout::Locked,
+            Some(_) if self.active_panel.is_some() => WindowLayout::Panel,
+            Some(page) => {
+                let page = page.read(cx);
+                match page.view_mode() {
+                    ViewMode::Full => WindowLayout::Full,
+                    ViewMode::Simple => WindowLayout::Compact { visible: page.simple_visible_count() },
+                }
             }
         };
         window_state::update_layout(layout, window, cx);
@@ -1174,7 +1204,7 @@ impl Render for SapApp {
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
-                    .child(self.render_title_bar(cx, self.panel_title.clone()))
+                    .child(self.render_title_bar(window, cx, self.panel_title.clone()))
                     .child(div().flex_1().min_h_0().min_w_0().relative().child(view)),
             )
             .into_any_element()
@@ -1197,7 +1227,7 @@ impl Render for SapApp {
                         .flex_1()
                         .min_w_0()
                         .min_h_0()
-                        .child(self.render_title_bar(cx, None))
+                        .child(self.render_title_bar(window, cx, None))
                         .child(
                             div()
                                 .flex_1()
@@ -1211,7 +1241,11 @@ impl Render for SapApp {
             // 通知层由 kit 插件统一渲染（v0.7.0）；锁定页整体绘制在 priority 300
             // 的 deferred 层（高于通知/提示浮层），锁定前发出的 toast（如「已发起
             // SAP 登录」）不会残留在锁定页——v1.4.0 的安全边界语义保持
-            gpui::deferred(locked).with_priority(300).into_any_element()
+            if window.has_active_dialog(cx) {
+                locked.into_any_element()
+            } else {
+                gpui::deferred(locked).with_priority(300).into_any_element()
+            }
         }
     }
 }
@@ -1227,18 +1261,11 @@ pub(crate) enum ImportSource {
     Bat,
 }
 /// 应用主题（供设置页调用）：写入存储并切换。
-///
-/// v5 Should #4：不再预改 guard（那样 `save_settings` 的 `mem::replace`
-/// 捕获到的 old 已是新值，失败回滚等于没回滚）。改为只读快照 → 改副本 →
-/// 保存命令 → 失败即通知用户并 return，绝不假装「已切换」。
 pub fn apply_theme_and_save(theme: &str, window: &mut Window, cx: &mut App) {
     let store = AppState::global(cx).store.clone();
-    let mut settings = {
-        let s = store.lock();
-        s.settings.clone()
-    };
-    settings.theme = theme.to_string();
-    if let Err(e) = sap_backend::commands::settings::save_settings(&store, settings) {
+    if let Err(e) = sap_backend::commands::settings::update_settings(&store, |settings| {
+        settings.theme = theme.to_string();
+    }) {
         log::warn!("保存主题设置失败：{e}");
         window.push_notification(tf("保存主题设置失败：{e}", &[&e.to_string()]), cx);
         return;
@@ -1289,7 +1316,7 @@ mod smoke_tests {
             AppState::init(cx);
             AppState::global(cx).store.lock().credentials = vec![sap_backend::models::Credential {
                 id: "sample-connection".into(),
-                display_name: Some("示例 SAP 开发系统".into()),
+                display_name: Some("示例 SAP 开发系统 · 用于验证长连接名在窄窗口下的布局".into()),
                 connection_id: "DEMO DEV".into(),
                 system_id: "ABC".into(),
                 client: "030".into(),
@@ -1326,7 +1353,7 @@ mod smoke_tests {
                 .as_ref()
                 .and_then(|page| page.upgrade())
                 .unwrap();
-            page.update(cx, |_, cx| cx.notify());
+            page.update(cx, |page, cx| page.refresh(cx));
             window.draw(cx).clear(cx);
             assert_eq!(window.viewport_size(), initial);
         });
@@ -1335,7 +1362,12 @@ mod smoke_tests {
             let full = cx
                 .debug_bounds("full-connection-row")
                 .expect("full row painted");
-            assert!(full.size.width >= initial.width - gpui_kit::px(40.));
+            let sidebar_width = if initial.width >= gpui_kit::px(super::main_page::SIDEBAR_AT) {
+                cx.debug_bounds("connections-sidebar").expect("sidebar painted").size.width
+            } else {
+                gpui_kit::px(0.)
+            };
+            assert!(full.size.width >= initial.width - sidebar_width - gpui_kit::px(40.));
         }
 
         cx.update(|window, cx| {
@@ -1343,6 +1375,48 @@ mod smoke_tests {
             window.draw(cx).clear(cx);
             assert_eq!(window.viewport_size(), initial);
         });
+
+        #[cfg(debug_assertions)]
+        {
+            use gpui_kit::{px, size};
+            cx.update(|_, cx| {
+                let app = AppState::global(cx).weak_app.as_ref().unwrap().upgrade().unwrap();
+                app.update(cx, |app, cx| app.close_panel_impl(cx));
+            });
+            for width in [430., 610., 799., 800., 880., 900.] {
+                cx.simulate_resize(size(px(width), px(520.)));
+                cx.update(|window, cx| window.draw(cx).clear(cx));
+                let row = cx.debug_bounds("full-connection-row").expect("full row painted");
+                let actions = cx.debug_bounds("full-connection-actions").expect("actions painted");
+                let sidebar = cx.debug_bounds("connections-sidebar");
+                assert_eq!(sidebar.is_some(), width >= super::main_page::SIDEBAR_AT);
+                if let Some(sidebar) = sidebar {
+                    assert_eq!(sidebar.size.width, px(super::main_page::SIDEBAR_WIDTH));
+                    assert!(row.left() >= sidebar.right());
+                }
+                let environment = cx.debug_bounds("full-connection-environment");
+                assert_eq!(environment.is_some(), width >= 610.);
+                if let Some(environment) = environment {
+                    let header = cx.debug_bounds("environment-header").unwrap();
+                    assert!((environment.left() - header.left()).abs() <= px(2.));
+                    assert!(environment.right() <= actions.left());
+                }
+                assert!(actions.left() > row.left());
+                assert!(actions.right() <= row.right());
+                assert!(actions.right() < px(width));
+            }
+            for (key, visible) in [
+                ("sidebar-favorites", false),
+                ("sidebar-all", true),
+                ("sidebar-production", false),
+                ("sidebar-production", true),
+            ] {
+                let position = cx.debug_bounds(key).unwrap().center();
+                cx.simulate_click(position, gpui_kit::Modifiers::default());
+                cx.update(|window, cx| window.draw(cx).clear(cx));
+                assert_eq!(cx.debug_bounds("full-connection-row").is_some(), visible, "{key}");
+            }
+        }
     }
 
     /// 测试用空视图：仅用于给 active_panel 造一个真实存在的面板。

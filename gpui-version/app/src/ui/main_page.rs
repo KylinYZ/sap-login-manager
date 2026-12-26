@@ -8,7 +8,7 @@
 
 use super::MasterSecret;
 use super::i18n::{t, tf};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::ElementExt as _;
@@ -35,6 +35,19 @@ use crate::state::AppState;
 use super::credential_card;
 use super::credential_form::{ENV_CODES, LANG_CODES, environment_label, language_label};
 use super::tokens;
+
+pub(super) const SIDEBAR_WIDTH: f32 = 184.;
+pub(super) const SIDEBAR_AT: f32 = 800.;
+
+fn environment_choices() -> [(&'static str, &'static str); 5] {
+    [
+        ("production", t("生产")),
+        ("test", t("测试")),
+        ("development", t("开发")),
+        ("configuration", t("配置")),
+        ("", t("未分类")),
+    ]
+}
 
 use super::cred_filter::{SortBy, credential_in_group, env_alias, env_rank, within_recent_days};
 pub(crate) use super::cred_filter::{group_display_name, system_group_env};
@@ -143,16 +156,21 @@ pub struct MainPage {
     /// 环境快速筛选 chip（v1.2.0）：None=全部，Some("production")=指定环境；
     /// 与搜索 env: 语法、分组筛选结果层 AND 叠加，互不改写
     env_filter: Option<String>,
-    /// 全量凭证（已排序：置顶 → 收藏 → 登录次数 → 最后登录）
+    /// 全量凭证（存储返回顺序：收藏 → 登录次数 → 最后登录）
     credentials: Vec<Credential>,
     /// 分组
     groups: Vec<Group>,
     /// 默认分组 ID（选中时显示全部，与 Tauri 版一致）
     default_group_id: Option<String>,
-    /// 筛选结果（数据/搜索/分组变化时重算）
-    filtered: Vec<Credential>,
+    /// 筛选结果是全量凭据的下标，每次替换全量数据后重算。
+    filtered: Vec<usize>,
     /// 置顶的凭据 ID
     pinned: HashSet<String>,
+    hidden_in_simple: HashSet<String>,
+    simple_visible: Vec<usize>,
+    view_mode: ViewMode,
+    compact_mode: bool,
+    saving_list_change: bool,
     /// 当前排序方式
     sort_by: SortBy,
     /// 多选中的凭据 ID
@@ -221,11 +239,12 @@ impl MainPage {
         if let Some(ref err) = load_error {
             window.push_notification(tf("加载失败：{e}", &[err]), cx);
         }
-        let (default_group_setting, default_group_id) = {
+        let (default_group_setting, default_group_id, settings) = {
             let s = store.lock();
             (
                 s.settings.default_group.clone(),
                 sap_backend::storage::get_default_group_id(&s),
+                s.settings.clone(),
             )
         };
 
@@ -254,29 +273,24 @@ impl MainPage {
                 }
             });
 
-        let pinned: HashSet<String> = {
-            let s = store.lock();
-            s.settings.pinned_credential_ids.iter().cloned().collect()
-        };
-        let recent_days: u32 = {
-            let s = store.lock();
-            let d = s.settings.recent_days;
-            if d == 0 { 7 } else { d }
-        };
-
         let mut page = Self {
             focus_handle: cx.focus_handle(),
             master_password,
             search_input,
             search_query: String::new(),
             selected_group,
-            recent_days,
+            recent_days: if settings.recent_days == 0 { 7 } else { settings.recent_days },
             env_filter: None,
             credentials,
             groups,
             default_group_id,
             filtered: Vec::new(),
-            pinned,
+            pinned: settings.pinned_credential_ids.into_iter().collect(),
+            hidden_in_simple: settings.hidden_in_simple.into_iter().collect(),
+            simple_visible: Vec::new(),
+            view_mode: settings.view_mode,
+            compact_mode: settings.compact_mode,
+            saving_list_change: false,
             sort_by: SortBy::Default,
             selected: HashSet::new(),
             last_selected_ix: None,
@@ -296,6 +310,7 @@ impl MainPage {
             load_error,
             _search_subscription,
         };
+        page.update_simple_visible();
         page.refilter();
         page
     }
@@ -311,6 +326,10 @@ impl MainPage {
     /// v5 Should #16：任一加载失败都**保留已有列表**并在顶部显示错误条，
     /// 不再把刚操作过的列表清空成「暂无凭据」；全部成功才清除错误条。
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        // 后台写盘期间保留当前快照。该任务结束后统一从存储刷新。
+        if self.saving_list_change {
+            return;
+        }
         let store = AppState::global(cx).store.clone();
         let mut errors: Vec<String> = Vec::new();
         match cred_cmd::get_credentials(&store) {
@@ -336,7 +355,11 @@ impl MainPage {
             let s = store.lock();
             self.default_group_id = sap_backend::storage::get_default_group_id(&s);
             self.pinned = s.settings.pinned_credential_ids.iter().cloned().collect();
+            self.hidden_in_simple = s.settings.hidden_in_simple.iter().cloned().collect();
+            self.view_mode = s.settings.view_mode;
+            self.compact_mode = s.settings.compact_mode;
         }
+        self.update_simple_visible();
         // 分组被删除时回退到全部（favorites/recent 为虚拟分组，不校验）
         if let Some(ref gid) = self.selected_group {
             if gid != "favorites" && gid != "recent" && !self.groups.iter().any(|g| &g.id == gid) {
@@ -408,24 +431,26 @@ impl MainPage {
         input.update(cx, |s, cx| {
             s.set_placeholder(t("搜索系统、集团或账号"), window, cx);
         });
+        if !self.search_query.is_empty() {
+            self.refilter();
+        }
         cx.notify();
     }
 
     /// 重算筛选结果（搜索 + 环境 chip + 分组）
     fn refilter(&mut self) {
-        // v5 Consider #29：last_selected_ix 记录的是 filtered 里的**位置序号**，
-        // 排序切换 / 筛选 / 增删后列表会重排，旧序号会指向别的卡片，导致
-        // Shift 范围选择与方向键导航起点错位。重算筛选时一律复位。
+        // 重排后原序号可能指向别的卡片，复位 Shift 范围选择和方向键起点。
         self.last_selected_ix = None;
         let q = self.search_query.to_lowercase();
-        let sel = self.selected_group.clone();
-        let env_sel = self.env_filter.clone();
+        let selected_group = self.selected_group.as_deref();
+        let env_filter = self.env_filter.as_deref();
+        let default_group_id = self.default_group_id.as_deref();
+        let recent_days = self.recent_days;
 
-        // 结构化搜索语法：env:生产（中文别名或 production 等原值）、grp:分组名，
-        // 可多个叠加（AND）；其余词合并后保持原「整串 contains」行为
-        let mut env_filters: Vec<String> = Vec::new();
-        let mut grp_filters: Vec<String> = Vec::new();
-        let mut plain_terms: Vec<&str> = Vec::new();
+        // 结构化条件可以叠加（AND），其余词合并后仍在单个字段中做整串匹配。
+        let mut env_filters = Vec::new();
+        let mut grp_filters = Vec::new();
+        let mut plain_terms = Vec::new();
         for tok in q.split_whitespace() {
             if let Some(v) = tok.strip_prefix("env:") {
                 if !v.is_empty() {
@@ -433,7 +458,7 @@ impl MainPage {
                 }
             } else if let Some(v) = tok.strip_prefix("grp:") {
                 if !v.is_empty() {
-                    grp_filters.push(v.to_string());
+                    grp_filters.push(v);
                 }
             } else {
                 plain_terms.push(tok);
@@ -441,153 +466,117 @@ impl MainPage {
         }
         let plain_q = plain_terms.join(" ");
         let structured = !env_filters.is_empty() || !grp_filters.is_empty();
+        // 每个分组只计算一次存储名和当前界面译名。
+        let mut group_names = HashMap::new();
+        if !q.is_empty() && (!structured || !plain_q.is_empty() || !grp_filters.is_empty()) {
+            for group in &self.groups {
+                group_names.entry(group.id.as_str()).or_insert_with(|| {
+                    (group.group_name.to_lowercase(), group_display_name(group).to_lowercase())
+                });
+            }
+        }
 
-        self.filtered = self
-            .credentials
-            .iter()
-            .filter(|c| {
-                // 搜索匹配（与 Tauri 版字段一致）
-                let ms = if q.is_empty() {
-                    true
-                } else {
-                    let display = c.display_name.clone().unwrap_or_default();
-                    let group_name = c
-                        .group_id
-                        .as_ref()
-                        .and_then(|gid| self.groups.iter().find(|g| &g.id == gid))
-                        .map(|g| g.group_name.clone())
-                        .unwrap_or_default();
-                    // 译名参与匹配：英文界面搜 "Production" 也能命中系统分组
-                    let group_display = c
-                        .group_id
-                        .as_ref()
-                        .and_then(|gid| self.groups.iter().find(|g| &g.id == gid))
-                        .map(group_display_name)
-                        .unwrap_or_default();
-                    // 结构化条件：全部满足（AND）
-                    if !env_filters.iter().all(|e| c.environment == *e) {
-                        return false;
-                    }
-                    if !grp_filters.iter().all(|g| {
-                        group_name.to_lowercase().contains(g)
-                            || group_display.to_lowercase().contains(g)
-                    }) {
-                        return false;
-                    }
-                    // 仅有结构化条件时直接通过；否则剩余词走原字段整串匹配
-                    if structured && plain_q.is_empty() {
-                        true
-                    } else {
-                        [
-                            display,
-                            c.connection_id.clone(),
-                            c.system_id.clone(),
-                            c.username.clone(),
-                            c.app_server.clone(),
-                            c.message_server.clone(),
-                            c.system_number.clone(),
-                            c.client.clone(),
-                            c.description.clone(),
-                            c.saprouter.clone(),
-                            c.logon_group.clone(),
-                            c.snc_name.clone(),
-                            c.environment.clone(),
-                            group_name,
-                            group_display,
-                        ]
-                        .iter()
-                        .any(|f| !f.is_empty() && f.to_lowercase().contains(&plain_q))
-                    }
-                };
-                if !ms {
-                    return false;
-                }
-                // 环境 chip 筛选（与搜索 env: 语法独立，结果层 AND 叠加）。
-                // v1.4.0 修复：原先落在「搜索非空」分支内，搜索框为空时被
-                // q.is_empty() 短路整体跳过，点 chip 筛选不生效；提到外层恒定生效
-                if let Some(ef) = &env_sel {
-                    if c.environment != *ef {
-                        return false;
-                    }
-                }
-                // 分组归属（唯一实现 credential_in_group，cred_filter 模块）：
-                // 含收藏/最近登录/默认组/系统组/自定义组完整语义，
-                // 与环境 chip 计数共用同一实现
-                credential_in_group(
-                    c,
-                    sel.as_deref(),
-                    self.default_group_id.as_deref(),
-                    self.recent_days,
-                )
-            })
-            .cloned()
-            .collect();
+        let credentials = &self.credentials;
+        self.filtered.clear();
+        self.filtered.extend(credentials.iter().enumerate().filter_map(|(ix, c)| {
+            if env_filter.is_some_and(|e| c.environment != e)
+                || !credential_in_group(c, selected_group, default_group_id, recent_days)
+                || !env_filters.iter().all(|e| c.environment == *e)
+            {
+                return None;
+            }
+            if q.is_empty() {
+                return Some(ix);
+            }
+            let group_names = c.group_id.as_deref().and_then(|id| group_names.get(id));
+            let matches_group = |term: &str| {
+                group_names.is_some_and(|(name, translated)| {
+                    (!name.is_empty() && name.contains(term))
+                        || (!translated.is_empty() && translated.contains(term))
+                })
+            };
+            if !grp_filters.iter().all(|g| matches_group(g)) {
+                return None;
+            }
+            if (structured && plain_q.is_empty()) || matches_group(&plain_q) {
+                return Some(ix);
+            }
+            let fields = [
+                c.display_name.as_deref().unwrap_or_default(),
+                &c.connection_id,
+                &c.system_id,
+                &c.username,
+                &c.app_server,
+                &c.message_server,
+                &c.system_number,
+                &c.client,
+                &c.description,
+                &c.saprouter,
+                &c.logon_group,
+                &c.snc_name,
+                &c.environment,
+            ];
+            fields
+                .iter()
+                .any(|field| {
+                    !field.is_empty()
+                        && if field.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+                            field.contains(&plain_q)
+                        } else {
+                            field.to_lowercase().contains(&plain_q)
+                        }
+                })
+                .then_some(ix)
+        }));
 
-        // 排序（置顶项稳定排最前）
+        let name_key = |ix: usize| {
+            let c = &credentials[ix];
+            c.display_name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&c.connection_id)
+                .to_lowercase()
+        };
+        let recent = selected_group == Some("recent");
+        let pinned = &self.pinned;
+        let unpinned = |ix: usize| !recent && !pinned.contains(&credentials[ix].id);
         match self.sort_by {
             SortBy::Default => {
-                // 默认排序：
-                // 1) 分组内有登录记录 → 登录次数从高到低（同次数按环境分组序，再按最近登录）
-                // 2) 全都没登录过 → 系统分组顺序：配置→开发→测试→正式→未分组
-                // 3) 全为未分组 → 按名称从上到下
-                let any_login = self.filtered.iter().any(|c| c.login_count > 0);
-                let all_ungrouped = self
-                    .filtered
-                    .iter()
-                    .all(|c| c.group_id.as_deref().is_none_or(str::is_empty));
+                let all_ungrouped = self.filtered.iter().all(|&ix| {
+                    credentials[ix].group_id.as_deref().is_none_or(str::is_empty)
+                });
                 if all_ungrouped {
-                    let key = |c: &Credential| {
-                        c.display_name
-                            .clone()
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| c.connection_id.clone())
-                            .to_lowercase()
-                    };
-                    self.filtered.sort_by_key(|c| key(c));
-                } else if any_login {
-                    self.filtered.sort_by(|a, b| {
-                        b.login_count
-                            .cmp(&a.login_count)
-                            .then_with(|| env_rank(&a.environment).cmp(&env_rank(&b.environment)))
-                            .then_with(|| b.last_login_at.cmp(&a.last_login_at))
+                    self.filtered.sort_by_cached_key(|&ix| name_key(ix));
+                } else if self.filtered.iter().any(|&ix| credentials[ix].login_count > 0) {
+                    self.filtered.sort_by_key(|&ix| {
+                        let c = &credentials[ix];
+                        (std::cmp::Reverse(c.login_count), env_rank(&c.environment), std::cmp::Reverse(c.last_login_at))
                     });
                 } else {
-                    self.filtered.sort_by_key(|c| env_rank(&c.environment));
+                    self.filtered.sort_by_key(|&ix| env_rank(&credentials[ix].environment));
                 }
             }
-            SortBy::Frequently => self
-                .filtered
-                .sort_by_key(|c| std::cmp::Reverse(c.login_count)),
-            SortBy::Recent => self
-                .filtered
-                .sort_by_key(|c| std::cmp::Reverse(c.last_login_at)),
-            SortBy::Name => self.filtered.sort_by(|a, b| {
-                let key = |c: &Credential| {
-                    c.display_name
-                        .clone()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| c.connection_id.clone())
-                        .to_lowercase()
-                };
-                key(a).cmp(&key(b))
+            SortBy::Frequently => self.filtered.sort_by_cached_key(|&ix| {
+                (unpinned(ix), std::cmp::Reverse(credentials[ix].login_count))
             }),
+            SortBy::Recent => self.filtered.sort_by_cached_key(|&ix| {
+                (unpinned(ix), std::cmp::Reverse(credentials[ix].last_login_at))
+            }),
+            SortBy::Name => self.filtered.sort_by_cached_key(|&ix| (unpinned(ix), name_key(ix))),
         }
-        // 「最近登录」分组视图：恒按最后登录时间降序（纯时间序，未登录过的沉底；
-        // 不套用置顶/默认排序规则）
-        if self.selected_group.as_deref() == Some("recent") {
-            self.filtered
-                .sort_by_key(|c| std::cmp::Reverse(c.last_login_at));
-        }
-        // 置顶项恒定排最前——默认排序除外：
-        // 默认排序严格按既定规则（登录次数降序等），不被置顶卡打断
-        if self.sort_by != SortBy::Default && self.selected_group.as_deref() != Some("recent") {
-            let pinned = &self.pinned;
-            self.filtered.sort_by_key(|c| !pinned.contains(&c.id));
+        // 最近登录按时间优先，同时间仍按所选排序方式排列。
+        if recent && self.sort_by != SortBy::Recent {
+            self.filtered.sort_by_key(|&ix| std::cmp::Reverse(credentials[ix].last_login_at));
         }
 
-        // 清理已删除凭据的选中态
-        let ids: HashSet<&String> = self.filtered.iter().map(|c| &c.id).collect();
-        self.selected.retain(|id| ids.contains(id));
+        if !self.selected.is_empty() {
+            let ids: HashSet<&str> = self.filtered.iter().map(|&ix| credentials[ix].id.as_str()).collect();
+            self.selected.retain(|id| ids.contains(id.as_str()));
+        }
+    }
+
+    fn filtered_credential(&self, index: usize) -> Option<&Credential> {
+        self.credentials.get(*self.filtered.get(index)?)
     }
 
     /// 当前选中的凭据 ID 列表（按 filtered 展示顺序输出——HashSet 迭代序
@@ -595,6 +584,7 @@ impl MainPage {
     fn selected_ids(&self) -> Vec<String> {
         self.filtered
             .iter()
+            .map(|&ix| &self.credentials[ix])
             .filter(|c| self.selected.contains(&c.id))
             .map(|c| c.id.clone())
             .collect()
@@ -617,7 +607,11 @@ impl MainPage {
         if !self.filtered.is_empty() && self.selected.len() == self.filtered.len() {
             self.selected.clear();
         } else {
-            self.selected = self.filtered.iter().map(|c| c.id.clone()).collect();
+            self.selected = self
+                .filtered
+                .iter()
+                .map(|&ix| self.credentials[ix].id.clone())
+                .collect();
         }
         cx.notify();
     }
@@ -635,8 +629,7 @@ impl MainPage {
     pub(crate) fn select_range(&mut self, ix: usize, cx: &mut Context<Self>) {
         let Some(start) = self.last_selected_ix else {
             self.selected.insert(
-                self.filtered
-                    .get(ix)
+                self.filtered_credential(ix)
                     .map(|c| c.id.clone())
                     .unwrap_or_default(),
             );
@@ -649,8 +642,8 @@ impl MainPage {
             .filtered
             .get(lo..=hi.min(self.filtered.len().saturating_sub(1)))
         {
-            for c in slice {
-                self.selected.insert(c.id.clone());
+            for &index in slice {
+                self.selected.insert(self.credentials[index].id.clone());
             }
         }
         cx.notify();
@@ -664,8 +657,22 @@ impl MainPage {
     /// 信息缺失的凭据在此兜底拦截（右键菜单与悬停按钮此前各自 disabled，
     /// 双击等路径曾绕过校验直接发起登录）
     pub fn login(&mut self, cred_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.login_with_completion(cred_id, window, cx, |success, window, cx| {
+            if success {
+                window.push_notification(t("已发起 SAP 登录"), cx);
+            }
+        });
+    }
+
+    pub(super) fn login_with_completion(
+        &mut self,
+        cred_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        completed: impl FnOnce(bool, &mut Window, &mut App) + 'static,
+    ) -> bool {
         if !self.login_request_available() {
-            return;
+            return false;
         }
         let store = AppState::global(cx).store.clone();
         let hint = {
@@ -683,7 +690,7 @@ impl MainPage {
                 hint,
                 t("请编辑连接并补齐所需字段。"),
             );
-            return;
+            return false;
         }
         self.last_login_request = Some(std::time::Instant::now());
         self.logging_in = true;
@@ -701,20 +708,22 @@ impl MainPage {
             _ = this.update_in(window, |page: &mut Self, window, cx| {
                 page.logging_in = false;
                 page.logging_in_id = None;
-                match result {
-                    Ok(()) => window.push_notification(t("已发起 SAP 登录"), cx),
-                    Err(e) => super::show_operation_error(
+                let success = result.is_ok();
+                if let Err(e) = result {
+                    super::show_operation_error(
                         window,
                         cx,
                         t("登录失败"),
                         e.to_string(),
                         t("请先检查 SAP 窗口，再核对 GUI 安装和连接设置。"),
-                    ),
+                    );
                 }
                 page.refresh(cx);
+                completed(success, window, cx);
             });
         })
         .detach();
+        true
     }
 
     fn login_request_available(&self) -> bool {
@@ -751,33 +760,31 @@ impl MainPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let store = AppState::global(cx).store.clone();
-        let mut settings = store.lock().settings.clone();
-        if settings.hidden_in_simple.contains(&id) {
-            settings.hidden_in_simple.retain(|hidden| hidden != &id);
-        } else {
-            settings.hidden_in_simple.push(id);
-        }
-        if let Err(error) = settings_cmd::save_settings(&store, settings) {
-            super::show_operation_error(
-                window,
-                cx,
-                t("设置精简显示失败"),
-                error.to_string(),
-                t("请检查数据目录后重试。"),
-            );
-        }
-        cx.notify();
+        self.save_list_change(window, cx, "设置精简显示失败", move |store| {
+            settings_cmd::update_settings(store, |settings| {
+                if settings.hidden_in_simple.contains(&id) {
+                    settings.hidden_in_simple.retain(|hidden| hidden != &id);
+                } else {
+                    settings.hidden_in_simple.push(id);
+                }
+            })
+        });
     }
 
-    fn simple_connections(&self, cx: &App) -> Vec<usize> {
-        let store = AppState::global(cx).store.lock();
-        let hidden = &store.settings.hidden_in_simple;
-        self.credentials
+    pub(super) fn view_mode(&self) -> ViewMode {
+        self.view_mode
+    }
+
+    pub(super) fn simple_visible_count(&self) -> usize {
+        self.simple_visible.len()
+    }
+
+    fn update_simple_visible(&mut self) {
+        self.simple_visible.clear();
+        self.simple_visible.extend(self.credentials
             .iter()
             .enumerate()
-            .filter_map(|(ix, cred)| (!hidden.contains(&cred.id)).then_some(ix))
-            .collect()
+            .filter_map(|(ix, cred)| (!self.hidden_in_simple.contains(&cred.id)).then_some(ix)));
     }
 
     fn handle_simple_key(
@@ -793,7 +800,7 @@ impl MainPage {
         if !matches!(key, "enter" | "arrowup" | "arrowdown") {
             return false;
         }
-        let visible = self.simple_connections(cx);
+        let visible = &self.simple_visible;
         if visible.is_empty() {
             return false;
         }
@@ -898,7 +905,7 @@ impl MainPage {
     }
 
     fn render_simple(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let visible = self.simple_connections(cx);
+        let visible = &self.simple_visible;
         if !visible
             .iter()
             .any(|&ix| Some(&self.credentials[ix].id) == self.simple_selection.as_ref())
@@ -942,7 +949,7 @@ impl MainPage {
                     let state = page.read(cx);
                     let weak = page.downgrade();
                     range
-                        .filter_map(|ix| state.credentials.get(*visible.get(ix)?))
+                        .filter_map(|ix| state.credentials.get(*state.simple_visible.get(ix)?))
                         .map(|cred| {
                             div()
                                 .w_full()
@@ -975,7 +982,11 @@ impl MainPage {
                     .bg(cx.theme().secondary)
                     .text_size(px(12.))
                     .text_color(cx.theme().muted_foreground)
-                    .child(t("双击系统登录")),
+                    .child(if self.saving_list_change {
+                        t("正在保存…")
+                    } else {
+                        t("双击系统登录")
+                    }),
             )
             .vertical_scrollbar(&self.simple_scroll)
             .into_any_element()
@@ -988,33 +999,59 @@ impl MainPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let store = AppState::global(cx).store.clone();
-        match cred_cmd::toggle_favorite(&store, cred_id) {
-            Ok(_) => self.refresh(cx),
-            Err(e) => window.push_notification(tf("操作失败：{e}", &[&e.to_string()]), cx),
-        }
+        self.save_list_change(window, cx, "收藏失败", move |store| {
+            cred_cmd::toggle_favorite(store, cred_id).map(|_| ())
+        });
     }
 
     /// 切换置顶（持久化到设置）
     pub fn toggle_pin(&mut self, cred_id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let store = AppState::global(cx).store.clone();
-        // v4 Should #7：只读快照，不预改 guard（同 set_default_group）
-        let mut settings = {
-            let s = store.lock();
-            s.settings.clone()
-        };
-        let pinned = &mut settings.pinned_credential_ids;
-        match pinned.iter().position(|i| i == &cred_id) {
-            Some(ix) => {
-                pinned.remove(ix);
-            }
-            None => pinned.push(cred_id),
-        }
-        if let Err(e) = settings_cmd::save_settings(&store, settings) {
-            window.push_notification(tf("置顶失败：{e}", &[&e.to_string()]), cx);
+        self.save_list_change(window, cx, "置顶失败", move |store| {
+            settings_cmd::update_settings(store, |settings| {
+                let pinned = &mut settings.pinned_credential_ids;
+                if let Some(ix) = pinned.iter().position(|id| id == &cred_id) {
+                    pinned.remove(ix);
+                } else {
+                    pinned.push(cred_id);
+                }
+            })
+        });
+    }
+
+    pub(super) fn is_saving_list_change(&self) -> bool {
+        self.saving_list_change
+    }
+
+    fn save_list_change(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        failure_title: &'static str,
+        save: impl FnOnce(&sap_backend::Store) -> sap_backend::commands::CmdResult<()> + Send + 'static,
+    ) {
+        if self.saving_list_change {
             return;
         }
-        self.refresh(cx);
+        self.saving_list_change = true;
+        cx.notify();
+        let store = AppState::global(cx).store.clone();
+        cx.spawn_in(window, async move |this, window| {
+            let result = window.background_executor().spawn(async move { save(&store) }).await;
+            _ = this.update_in(window, |page, window, cx| {
+                page.saving_list_change = false;
+                if let Err(error) = result {
+                    super::show_operation_error(
+                        window,
+                        cx,
+                        t(failure_title),
+                        error.to_string(),
+                        t("请检查数据目录后重试。"),
+                    );
+                }
+                page.refresh(cx);
+            });
+        })
+        .detach();
     }
 
     /// 打开编辑表单（右侧面板，内部滚动，小窗口不丢底栏）
@@ -1252,15 +1289,14 @@ impl MainPage {
         let (ids, skipped) = {
             let store = AppState::global(cx).store.clone();
             let s = store.lock();
-            let mut ok = Vec::new();
+            let mut by_id = HashMap::with_capacity(s.credentials.len());
+            for cred in &s.credentials {
+                by_id.entry(cred.id.as_str()).or_insert(cred);
+            }
+            let mut ok = Vec::with_capacity(ids.len());
             let mut skipped = 0usize;
             for id in ids {
-                let disabled = s
-                    .credentials
-                    .iter()
-                    .find(|c| c.id == id)
-                    .and_then(credential_card::login_disabled_hint)
-                    .is_some();
+                let disabled = by_id.get(id.as_str()).copied().and_then(credential_card::login_disabled_hint).is_some();
                 if disabled {
                     skipped += 1;
                 } else {
@@ -1270,7 +1306,13 @@ impl MainPage {
             (ok, skipped)
         };
         if ids.is_empty() {
-            window.push_notification(t("所选凭据均缺少登录信息"), cx);
+            super::show_operation_error(
+                window,
+                cx,
+                t("批量登录中断"),
+                t("所选凭据均缺少登录信息").into(),
+                t("请编辑连接并补齐所需字段。"),
+            );
             return;
         }
         if skipped > 0 {
@@ -1576,31 +1618,34 @@ impl MainPage {
                             pop_w,
                         ) = {
                             let p = page.read(cx);
+                            let mut by_env = HashMap::new();
+                            let mut by_group = HashMap::new();
+                            let mut fav_count = 0;
+                            let mut recent_count = 0;
+                            for cred in &p.credentials {
+                                *by_env.entry(cred.environment.as_str()).or_insert(0) += 1;
+                                if let Some(group_id) = cred.group_id.as_deref() {
+                                    *by_group.entry(group_id).or_insert(0) += 1;
+                                }
+                                fav_count += usize::from(cred.is_favorite);
+                                recent_count += usize::from(within_recent_days(cred, p.recent_days));
+                            }
                             let row = |g: &Group| Row {
                                 id: g.id.clone(),
                                 name: group_display_name(g),
                                 count: if let Some(env) = system_group_env(&g.id) {
-                                    p.credentials
-                                        .iter()
-                                        .filter(|c| c.environment == env)
-                                        .count()
+                                    by_env.get(env).copied().unwrap_or(0)
                                 } else if p.default_group_id.as_deref() == Some(g.id.as_str()) {
                                     p.credentials.len()
                                 } else {
-                                    p.credentials
-                                        .iter()
-                                        .filter(|c| c.group_id.as_deref() == Some(g.id.as_str()))
-                                        .count()
+                                    by_group.get(g.id.as_str()).copied().unwrap_or(0)
                                 },
                             };
                             (
                                 p.selected_group.clone(),
                                 p.credentials.len(),
-                                p.credentials.iter().filter(|c| c.is_favorite).count(),
-                                p.credentials
-                                    .iter()
-                                    .filter(|c| within_recent_days(c, p.recent_days))
-                                    .count(),
+                                fav_count,
+                                recent_count,
                                 p.groups
                                     .iter()
                                     .filter(|g| g.is_system || g.is_default)
@@ -1806,6 +1851,147 @@ impl MainPage {
                             .into_any_element()
                     }),
             )
+    }
+
+    fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let mut sidebar = v_flex()
+            .id("connections-sidebar")
+            .debug_selector(|| "connections-sidebar".into())
+            .w(px(SIDEBAR_WIDTH))
+            .flex_none()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px_3()
+            .py_4()
+            .gap_1()
+            .bg(cx.theme().sidebar)
+            .border_r_1()
+            .border_color(cx.theme().border);
+
+        let selected_group = self.selected_group.as_deref();
+        let mut favorites = 0;
+        let mut recent = 0;
+        let mut by_env = HashMap::new();
+        for cred in &self.credentials {
+            favorites += usize::from(cred.is_favorite);
+            recent += usize::from(within_recent_days(cred, self.recent_days));
+            if credential_in_group(
+                cred, selected_group, self.default_group_id.as_deref(), self.recent_days,
+            ) {
+                *by_env.entry(cred.environment.as_str()).or_insert(0) += 1;
+            }
+        }
+        let groups = [
+            (None, t("全部连接"), IconName::Layers, self.credentials.len()),
+            (Some("favorites"), t("收藏"), IconName::Star, favorites),
+            (Some("recent"), t("最近使用"), IconName::Clock, recent),
+        ];
+        for (id, label, icon, count) in groups {
+            let active = self.selected_group.as_deref() == id;
+            sidebar = sidebar.child(
+                self.nav_row(id.unwrap_or("all"), label, Some(icon), count, active, window, cx)
+                    .on_click(cx.listener(move |page, _, _, cx| {
+                        page.selected_group = id.map(str::to_owned);
+                        page.env_filter = None;
+                        page.refilter();
+                        cx.notify();
+                    })),
+            );
+        }
+        sidebar = sidebar.child(
+            div().mt_3().mb_1().px_2().text_size(px(tokens::TS_BASE))
+                .text_color(cx.theme().muted_foreground).child(t("环境")),
+        );
+        // 环境是分组之上的二次筛选，数量按当前分组统计。
+        for (env, label) in environment_choices() {
+            let count = by_env.get(env).copied().unwrap_or(0);
+            let active = self.env_filter.as_deref() == Some(env);
+            sidebar = sidebar.child(
+                self.nav_row(env, label, None, count, active, window, cx)
+                    .on_click(cx.listener(move |page, _, _, cx| {
+                        page.env_filter = (!active).then(|| env.to_owned());
+                        page.refilter();
+                        cx.notify();
+                    })),
+            );
+        }
+        sidebar
+            .child(div().mt_3().flex_none().w_full().flex().child(self.render_group_select(cx)))
+            .child(Button::new("sidebar-manage-groups").ghost().icon(IconName::FolderInput)
+                .label(t("管理分组"))
+                .on_click(|_, window, cx| super::request_open_group_manager(window, cx)))
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nav_row(
+        &self,
+        key: &'static str,
+        label: &'static str,
+        icon: Option<IconName>,
+        count: usize,
+        active: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let focus = window.use_keyed_state(
+            SharedString::from(format!("sidebar-focus-{key}")), cx,
+            |_, cx| cx.focus_handle().tab_stop(true),
+        ).read(cx).clone();
+        let hover_bg = cx.theme().popover;
+        let marker = match icon {
+            Some(icon) => Icon::new(icon).size_4().into_any_element(),
+            None => h_flex().w_4().justify_center().child(
+                div().size(px(8.)).rounded_full().bg(tokens::env_dot_color(key)),
+            ).into_any_element(),
+        };
+        h_flex()
+            .id(SharedString::from(format!("sidebar-{key}")))
+            .debug_selector(move || format!("sidebar-{key}").into())
+            .track_focus(&focus)
+            .flex_none()
+            .h(px(36.))
+            .px_2()
+            .gap_2()
+            .rounded(cx.theme().radius)
+            .cursor_pointer()
+            .text_size(px(tokens::TS_MD))
+            .when(active, |row| row.bg(cx.theme().list_active)
+                .font_weight(FontWeight::SEMIBOLD))
+            .when(!active, |row| row.hover(move |style| style.bg(hover_bg)))
+            .when(focus.is_focused(window), |row| row.focus_ring_style(window, cx))
+            .child(marker)
+            .child(div().flex_1().min_w_0().truncate().child(label))
+            .child(div().text_size(px(tokens::TS_BASE))
+                .text_color(cx.theme().muted_foreground).child(count.to_string()))
+    }
+
+    fn environment_menu(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let selected = self.env_filter.clone();
+        let weak = cx.weak_entity();
+        let label = selected.as_deref().map(|env| {
+            credential_card::env_label(env).unwrap_or_else(|| t("未分类"))
+        }).unwrap_or_else(|| t("全部环境"));
+        Button::new("environment-menu").secondary().small().label(label).dropdown_caret(true)
+            .dropdown_menu(move |mut menu, _, _| {
+                let choices = std::iter::once((None, t("全部环境"))).chain(
+                    environment_choices().into_iter().map(|(key, title)| (Some(key), title)),
+                );
+                for (key, title) in choices {
+                    let page = weak.clone();
+                    menu = menu.item(PopupMenuItem::new(title).checked(key == selected.as_deref())
+                        .on_click(move |_, _, cx| {
+                            if let Some(page) = page.upgrade() {
+                                page.update(cx, |page, cx| {
+                                    page.env_filter = key.map(str::to_owned);
+                                    page.refilter();
+                                    cx.notify();
+                                });
+                            }
+                        }));
+                }
+                menu
+            })
     }
 
     /// 排序下拉：默认 / 常用 / 最近登录 / 名称
@@ -2187,7 +2373,7 @@ impl MainPage {
     ) {
         let key: &str = event.keystroke.key.as_ref();
         let mods = &event.keystroke.modifiers;
-        let simple = AppState::global(cx).store.lock().settings.view_mode == ViewMode::Simple;
+        let simple = self.view_mode == ViewMode::Simple;
         if simple && self.handle_simple_key(event, window, cx) {
             return;
         }
@@ -2223,8 +2409,8 @@ impl MainPage {
             let next = (cur + 1).min(self.filtered.len() - 1);
             if next != cur {
                 self.selected.clear();
-                if let Some(c) = self.filtered.get(next) {
-                    self.selected.insert(c.id.clone());
+                if let Some(id) = self.filtered_credential(next).map(|c| c.id.clone()) {
+                    self.selected.insert(id);
                 }
                 self.last_selected_ix = Some(next);
                 cx.notify();
@@ -2235,8 +2421,8 @@ impl MainPage {
             let prev = cur.saturating_sub(1);
             if prev != cur {
                 self.selected.clear();
-                if let Some(c) = self.filtered.get(prev) {
-                    self.selected.insert(c.id.clone());
+                if let Some(id) = self.filtered_credential(prev).map(|c| c.id.clone()) {
+                    self.selected.insert(id);
                 }
                 self.last_selected_ix = Some(prev);
                 cx.notify();
@@ -2253,12 +2439,15 @@ impl Focusable for MainPage {
 
 impl Render for MainPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 视图切换和密度设置立即生效。后台持有存储锁时继续绘制已有快照。
+        if let Ok(store) = AppState::global(cx).store.try_lock() {
+            self.view_mode = store.settings.view_mode;
+            self.compact_mode = store.settings.compact_mode;
+        }
         if self.credentials.is_empty() && self.load_error.is_none() {
             return self.render_first_run(cx);
         }
-        if AppState::global(cx).store.lock().settings.view_mode == ViewMode::Simple
-            && self.load_error.is_none()
-        {
+        if self.view_mode == ViewMode::Simple && self.load_error.is_none() {
             return self.render_simple(cx);
         }
         let count = self.filtered.len();
@@ -2268,11 +2457,9 @@ impl Render for MainPage {
         let empty_all = self.credentials.is_empty();
         let filter_active =
             is_searching || self.selected_group.is_some() || self.env_filter.is_some();
-        let wide = window.viewport_size().width >= px(650.);
-        let compact = {
-            let s = AppState::global(cx).store.lock();
-            s.settings.compact_mode
-        };
+        let sidebar = window.viewport_size().width >= px(SIDEBAR_AT);
+        let wide = window.viewport_size().width >= px(610.);
+        let compact = self.compact_mode;
         // 卡片列表（uniform_list 虚拟滚动）
         let entity = cx.entity();
         let list = uniform_list(
@@ -2283,7 +2470,7 @@ impl Render for MainPage {
                 let weak = entity.clone().downgrade();
                 range
                     .filter_map(|ix| {
-                        let cred = page.filtered.get(ix)?;
+                        let cred = page.filtered_credential(ix)?;
                         let is_selected = page.selected.contains(&cred.id);
                         let is_pinned = page.pinned.contains(&cred.id);
                         let just_copied = page.copied_id.as_deref() == Some(cred.id.as_str());
@@ -2299,6 +2486,8 @@ impl Render for MainPage {
                                     wide,
                                     compact,
                                     just_copied,
+                                    !page.hidden_in_simple.contains(&cred.id),
+                                    page.saving_list_change,
                                     page.logging_in_id.as_deref(),
                                     &weak,
                                     cx,
@@ -2321,7 +2510,6 @@ impl Render for MainPage {
             .min_h_0()
             .min_w_0()
             .relative()
-            .pt_1()
             .vertical_scrollbar(&self.list_scroll)
             .when(selected_count > 0, |this| this.pb(px(64.)))
             .when(selected_count == 0, |this| this.pb_3())
@@ -2380,226 +2568,64 @@ impl Render for MainPage {
 
         let toolbar = h_flex()
             .flex_none()
+            .items_center()
             .gap_2()
-            .p_3()
-            .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&self.search_input)
-                        .prefix(Icon::new(IconName::Search).size_4())
-                        .bg(cx.theme().popover)
-                        .border_color(cx.theme().input)
-                        .cleanable(true),
-                ),
-            )
-            .child(
-                Button::new("new-connection")
-                    .primary()
-                    .icon(IconName::Plus)
-                    .label(t("新增连接"))
-                    .on_click(|_, window, cx| super::open_credential_panel(None, window, cx)),
-            )
-            .child(
-                Button::new("discover-connection")
-                    .outline()
-                    .label(t("从本机获取"))
-                    .on_click(|_, window, cx| super::request_discovery(window, cx)),
-            );
+            .px_4()
+            .pt_4()
+            .pb_2()
+            .child(div().flex_1().min_w_0().truncate()
+                .font_weight(FontWeight::SEMIBOLD).text_size(px(tokens::TS_XL))
+                .child(t("连接列表")))
+            .when(filter_active && wide, |row| row.child(
+                div().text_size(px(tokens::TS_BASE)).text_color(cx.theme().muted_foreground)
+                    .child(tf("{shown} / {total} 条", &[&count.to_string(), &self.credentials.len().to_string()])),
+            ))
+            .child(Button::new("discover-connection").ghost()
+                .icon(IconName::Monitor).tooltip(t("从本机获取"))
+                .when(wide, |button| button.label(t("从本机获取")))
+                .on_click(|_, window, cx| super::request_discovery(window, cx)))
+            .child(Button::new("new-connection").primary().icon(IconName::Plus)
+                .label(t("新增连接"))
+                .on_click(|_, window, cx| super::open_credential_panel(None, window, cx)));
 
         let filter_row = h_flex()
             .flex_none()
-            .items_center()
             .gap_2()
-            .px_3()
-            .pt_2()
-            .child(self.render_group_select(cx))
-            .child(self.render_sort_select(cx))
-            // 结果计数（2026-09-29 审计③）：搜索/筛选后的反馈闭环。
-            // v1.5.3：仅筛选激活时显示——无筛选时「N / N 条」与分组下拉
-            // 自带的「· 总数」语义重复；行尾 muted 弱化，不与下拉抢视觉
-            .when(filter_active, |row| {
+            .px_4()
+            .py_2()
+            .child(div().flex_1().min_w_0().child(
+                Input::new(&self.search_input)
+                    .prefix(Icon::new(IconName::Search).size_4())
+                    .text_size(px(tokens::TS_MD))
+                    .bg(cx.theme().secondary)
+                    .border_color(cx.theme().secondary)
+                    .cleanable(true),
+            ))
+            .when(self.saving_list_change, |row| {
                 row.child(
                     div()
                         .flex_none()
-                        .text_size(px(super::tokens::TS_SM))
-                        // 信息性文字走 text_secondary（muted 留给装饰性，使用守则）
-                        .text_color(super::tokens::text_secondary(cx))
-                        .child(tf(
-                            "{shown} / {total} 条",
-                            &[&count.to_string(), &self.credentials.len().to_string()],
-                        )),
+                        .text_size(px(tokens::TS_XS))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(t("正在保存…")),
                 )
-            });
-
-        // 环境筛选 chips（v1.4.0 方案 D）：独立一行放分组行下方；
-        // 未激活 = 浅环境色底（env_soft_colors）+ 常规次要文字（文字不染环境色），
-        // 激活 = 环境实底 + 白字（test 黄底白字 1.6:1 不达 AA → 用 env_soft 深字，
-        // 同头像先例）；v1.2.0 的左缘 3px 色条废除——方角色条贴圆角胶囊被裁出
-        // 斜缺口，且 gpui-kit 规范不建议用 leading bar 做标记，环境色改由底色承担。
-        // 恒定 6 枚不随数据增减（位置有肌肉记忆；v1.5.3 起 chip 尾部带计数，
-        // 宽度随数字微调）；未分类（environment 为空）独立成枚，不再由「全部」
-        // 兜底；单选语义：点选筛选、再点回「全部」。
-        //
-        // 计数口径（v1.5.3）：当前分组筛选（含收藏/最近登录/默认组语义，与
-        // refilter 的分组匹配完全一致）下各环境的条数，不叠加搜索与环境
-        // chip——筛选前即可预判分布；>99 显示 99+。
-        let sel_for_count = self.selected_group.clone();
-        let default_gid = self.default_group_id.clone();
-        let recent_days = self.recent_days;
-        // 与 refilter 共用唯一实现（cred_filter::credential_in_group）
-        let in_group = |c: &Credential| -> bool {
-            credential_in_group(
-                c,
-                sel_for_count.as_deref(),
-                default_gid.as_deref(),
-                recent_days,
-            )
-        };
-        let count_all = self.credentials.iter().filter(|c| in_group(c)).count();
-        let count_ungrouped = self
-            .credentials
-            .iter()
-            .filter(|c| in_group(c) && c.environment.is_empty())
-            .count();
-        let count_for = |env: Option<&str>| -> usize {
-            match env {
-                None => count_all,
-                Some("") => count_ungrouped,
-                Some(e) => self
-                    .credentials
-                    .iter()
-                    .filter(|c| in_group(c) && c.environment == e)
-                    .count(),
-            }
-        };
-        let chip_defs = [
-            (t("全部"), None),
-            (t("生产"), Some("production")),
-            (t("测试"), Some("test")),
-            (t("开发"), Some("development")),
-            (t("配置"), Some("configuration")),
-            (t("未分类"), Some("")),
-        ];
-        let chip_weak = cx.entity().downgrade();
-        let mut chips = Vec::with_capacity(chip_defs.len());
-        for (label, env) in chip_defs {
-            let active = self.env_filter.as_deref() == env;
-            let env_owned = env.map(|s| s.to_string());
-            let chip_weak = chip_weak.clone();
-            // 键盘可达（v1.4.2）：keyed FocusHandle（kit Button 同款先例，
-            // 跨重渲染存活）+ tab_stop 进 Tab 序；track_focus 后聚焦元素上
-            // Enter/Space 释放会以 ClickEvent::Keyboard 触发既有 on_click，
-            // 无需额外按键绑定；焦点环用 kit focus_ring_style
-            let chip_focus = window
-                .use_keyed_state(
-                    SharedString::from(format!("env-chip-focus-{}", env.unwrap_or("all"))),
-                    cx,
-                    |_, cx| cx.focus_handle().tab_stop(true),
-                )
-                .read(cx)
-                .clone();
-            let chip_focused = chip_focus.is_focused(window);
-            // 计数（v1.5.3）：>99 封顶 99+；激活 chip 继承胶囊字色/加粗，
-            // 未激活用 muted 弱化一档（标签 text_secondary → 计数 muted）
-            let n = count_for(env);
-            let n_str: SharedString = if n > 99 {
-                "99+".into()
-            } else {
-                n.to_string().into()
-            };
-            let chip = h_flex()
-                .id(SharedString::from(format!(
-                    "env-chip-{}",
-                    env.unwrap_or("all")
-                )))
-                .track_focus(&chip_focus)
-                .flex_none()
-                .h(px(22.))
-                .px(px(10.))
-                .gap_1()
-                .items_center()
-                .rounded(px(super::tokens::R_CHIP))
-                // 焦点环必须在 .rounded() 之后套用：focus_ring 在调用瞬间读取
-                // 元素 corner radii 画环（v1.5.1 修复——此前挂在前面，读到的
-                // 圆角是 0，环画成方角矩形框住圆角胶囊）
-                .when(chip_focused, |this| this.focus_ring_style(window, cx))
-                .cursor_pointer()
-                .text_size(px(super::tokens::TS_SM))
-                // 激活：环境实底 + 白字（「全部」前景反色胶囊，字色用 background）
-                .when(active, |this| {
-                    let env_bg = env.map(tokens::env_color);
-                    // test 实底黄 #f1c21b 两主题同色：env_soft_colors 主题感知化后
-                    // 深色 .1 是浅黄字，改固定深字 #633806（对黄 5.9:1 双主题通用）；
-                    // 「全部」bg=foreground：深色下 foreground 是近白 #edeff5，白字
-                    // 白上白仅 1.15:1——字色改 background 与前景底严格互补（浅 13.3/深 17.1）
-                    let env_fg = match env {
-                        Some("test") => gpui_kit::rgb(0x633806).into(),
-                        Some(_) => cx.theme().primary_foreground,
-                        None => cx.theme().background,
-                    };
-                    this.bg(env_bg.unwrap_or(cx.theme().foreground))
-                        .text_color(env_fg)
-                        .font_weight(FontWeight::SEMIBOLD)
-                })
-                // 未激活：「全部」白底描边；环境 chip 主题感知浅/深底 + 常规文字
-                .when(!active, |this| {
-                    let soft = env.map(|e| tokens::env_soft_colors(e, cx));
-                    match soft {
-                        Some((bg, _)) => this.bg(bg).text_color(super::tokens::text_secondary(cx)),
-                        None => this
-                            .bg(cx.theme().popover)
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .text_color(super::tokens::text_secondary(cx))
-                            .hover(|this| this.border_color(cx.theme().muted_foreground)),
-                    }
-                })
-                .on_click(move |event, window, cx| {
-                    // 鼠标点击不留焦点（v1.5.1 方案 A）：track_focus 元素按下即
-                    // 聚焦、画出焦点环，纯鼠标操作不需要；键盘 Tab 聚焦后的
-                    // Enter/Space 以 ClickEvent::Keyboard 到达这里，保留焦点
-                    // 使焦点环持续可见（键盘可达性不回退）
-                    if matches!(event, ClickEvent::Mouse(_)) {
-                        window.blur(cx);
-                    }
-                    if let Some(page) = chip_weak.upgrade() {
-                        let cur = env_owned.clone();
-                        page.update(cx, |page, cx| {
-                            page.env_filter = if page.env_filter == cur { None } else { cur };
-                            page.refilter();
-                            cx.notify();
-                        });
-                    }
-                });
-            chips.push(
-                chip.child(label).child(
-                    div()
-                        .text_size(px(super::tokens::TS_XS))
-                        // 激活态不设色：继承胶囊字色与 SEMIBOLD；未激活 muted 弱化
-                        .when(!active, |d| d.text_color(cx.theme().muted_foreground))
-                        .child(n_str),
-                ),
-            );
-        }
-        let chips_row = h_flex()
-            .flex_none()
-            .items_center()
-            .gap(px(6.))
-            .px_3()
-            .pt_1()
-            .children(chips);
+            })
+            .child(self.render_sort_select(cx));
 
         let list_header = h_flex()
             .items_center()
-            .gap_2()
+            .gap_3()
             .flex_none()
             .mx_3()
             .mt_2()
-            .px_3()
+            .px_4()
             .py_2()
             .bg(cx.theme().table_head)
+            .rounded_t(cx.theme().radius)
             .border_b_1()
             .border_color(cx.theme().border)
-            .text_size(px(tokens::TS_SM))
+            .text_size(px(tokens::TS_BASE))
+            .font_weight(FontWeight::MEDIUM)
             .text_color(cx.theme().table_head_foreground)
             .child(
                 h_flex()
@@ -2618,23 +2644,17 @@ impl Render for MainPage {
                     .w(px(credential_card::account_width(wide)))
                     .flex_none()
                     .truncate()
-                    .child(t("集团 / 账号")),
+                    .child(t("账号 / 集团")),
             )
             .when(wide, |row| {
                 row.child(
                     div()
-                        .w(px(credential_card::GUI_WIDTH))
+                        .debug_selector(|| "environment-header".into())
+                        .w(px(credential_card::ENV_WIDTH))
                         .flex_none()
-                        .child("SAP GUI"),
+                        .child(t("环境")),
                 )
             })
-            .child(
-                div()
-                    .w(px(credential_card::SIMPLE_WIDTH))
-                    .flex_none()
-                    .text_center()
-                    .child(t("精简显示")),
-            )
             .child(
                 div()
                     .w(px(credential_card::ACTIONS_WIDTH))
@@ -2660,9 +2680,20 @@ impl Render for MainPage {
                         .child(tf("加载失败：{e}（已保留上次成功加载的数据）", &[&err])),
                 )
             })
-            .child(toolbar)
-            .child(filter_row)
-            .when(wide, |content| content.child(chips_row))
+            .child(
+                v_flex()
+                    .flex_none()
+                    .bg(cx.theme().popover)
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(toolbar)
+                    .child(filter_row)
+                    .when(!sidebar, |controls| controls.child(
+                        h_flex().px_4().pb_2().gap_2()
+                            .child(self.render_group_select(cx))
+                            .child(self.environment_menu(cx)),
+                    )),
+            )
             .when(count > 0, |content| content.child(list_header))
             .child(list_area);
 
@@ -2677,6 +2708,7 @@ impl Render for MainPage {
             .bg(super::tokens::page_bg(cx))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
+            .when(sidebar, |root| root.child(self.render_sidebar(window, cx)))
             .child(content)
             // 删除凭据确认弹窗（不可逆操作，二次确认；确认后走 delete_credential + undo 通知）
             .when_some(self.pending_delete_cred_id.clone(), |root, cred_id| {

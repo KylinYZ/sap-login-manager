@@ -1,16 +1,16 @@
 //! Windows 原生集成：系统托盘 + 全局热键
 //!
 //! - 托盘图标：左键/「显示主窗口」激活窗口；「退出」结束进程
-//! - 全局热键 Ctrl+Shift+S：任意界面唤起窗口并打开命令面板（Raycast 式入口）
-//! - 事件桥接：tray-icon / global-hotkey 均通过 channel 投递事件，
-//!   这里用 150ms 轮询泵回 GPUI 主循环。
+//! - 全局热键（默认 Ctrl+Shift+S）：打开快速登录窗口
+//! - 原生回调只投递事件，GPUI 主线程按需更新窗口。
 //!
 //! 托盘使用内嵌应用图标，运行时从数据目录加载。
 
-use std::time::Duration;
+use std::sync::OnceLock;
 
+use async_channel::{Receiver, Sender};
 use global_hotkey::{
-    hotkey::{Code, HotKey, Modifiers},
+    hotkey::{HotKey, Modifiers},
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
 };
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -20,30 +20,80 @@ use tray_icon::{
 };
 
 use gpui_kit::*;
-use gpui_kit::component::WindowExt as _;
 
 use crate::state::AppState;
-use crate::ui::i18n::t;
+use crate::ui::i18n::{t, tf};
 use crate::ui::main_page::MainPage;
 use crate::ui::SapApp;
+use sap_backend::commands::settings as settings_cmd;
 
 /// 内嵌应用图标（多尺寸 ico，托盘自动选用；与 build.rs 资源嵌入同源）
 const ICON_BYTES: &[u8] = include_bytes!("../icons/login-manager-v2.ico");
+
+enum NativeEvent {
+    Show,
+    Quit,
+    Hotkey(u32),
+    Minimized,
+}
+
+static NATIVE_EVENTS: OnceLock<Sender<NativeEvent>> = OnceLock::new();
+
+fn send_event(event: NativeEvent) {
+    if let Some(sender) = NATIVE_EVENTS.get() {
+        // 回调可在原生消息分发期间执行，只排队。关闭接收端后丢弃迟到的通知。
+        let _ = sender.try_send(event);
+    }
+}
+
+fn install_event_handlers() -> Result<Receiver<NativeEvent>, String> {
+    let (sender, receiver) = async_channel::unbounded();
+    NATIVE_EVENTS
+        .set(sender)
+        .map_err(|_| "Native event handlers already installed".to_string())?;
+    // 这些 crate 的回调只能设置一次，要在创建托盘及注册热键前安装。
+    TrayIconEvent::set_event_handler(Some(|event| {
+        if matches!(
+            event,
+            TrayIconEvent::Click {
+                button: TrayMouseButton::Left,
+                button_state: TrayMouseButtonState::Up,
+                ..
+            }
+        ) {
+            send_event(NativeEvent::Show);
+        }
+    }));
+    GlobalHotKeyEvent::set_event_handler(Some(|event: GlobalHotKeyEvent| {
+        if event.state == HotKeyState::Pressed {
+            send_event(NativeEvent::Hotkey(event.id));
+        }
+    }));
+    MenuEvent::set_event_handler(Some(|event: MenuEvent| match event.id.0.as_str() {
+        "show" => send_event(NativeEvent::Show),
+        "quit" => send_event(NativeEvent::Quit),
+        _ => {}
+    }));
+    Ok(receiver)
+}
 
 /// Windows 原生集成句柄（存 AppState 持有即生效；进程退出时自动清理）
 pub struct NativeIntegration {
     /// 托盘句柄必须持有：drop 时图标会从任务栏移除
     _tray: TrayIcon,
-    /// 全局热键单独降级：被其它程序占用时只丢热键，不连托盘一起丢
-    _hotkey_manager: Option<GlobalHotKeyManager>,
-    /// 降级原因（非空时由主窗口 push_notification 告知用户）
-    pub degraded_reason: Option<String>,
+    wake_hotkey: Option<RegisteredHotkey>,
+    events: Option<Receiver<NativeEvent>>,
 }
 
 impl NativeIntegration {
-    pub fn new() -> Result<Self, String> {
+    pub fn new(shortcut: Option<&str>) -> Result<(Self, Option<String>), String> {
         let icon_path = ensure_icon_file()?;
         let icon = tray_icon::Icon::from_path(&icon_path, None).map_err(|e| e.to_string())?;
+        let events = if cfg!(test) {
+            None
+        } else {
+            Some(install_event_handlers()?)
+        };
 
         let menu = build_menu();
         // 托盘是关闭到托盘 / 退出的唯一入口，必须优先建成
@@ -54,32 +104,121 @@ impl NativeIntegration {
             .build()
             .map_err(|e| e.to_string())?;
 
-        let (hotkey_manager, degraded_reason) = match Self::init_hotkeys() {
-            Ok(manager) => (Some(manager), None),
+        let (wake_hotkey, degraded_reason) = match shortcut
+            .map(|text| parse_wake_hotkey(text).and_then(|key| RegisteredHotkey::new(key, text)))
+            .transpose()
+        {
+            Ok(hotkey) => (hotkey, None),
             Err(e) => {
                 log::warn!("全局热键注册失败，托盘保持可用：{e}");
                 (None, Some(e))
             }
         };
 
-        Ok(Self {
-            _tray: tray,
-            _hotkey_manager: hotkey_manager,
+        Ok((
+            Self {
+                _tray: tray,
+                wake_hotkey,
+                events,
+            },
             degraded_reason,
-        })
+        ))
     }
 
-    fn init_hotkeys() -> Result<GlobalHotKeyManager, String> {
-        let manager = GlobalHotKeyManager::new().map_err(|e| e.to_string())?;
-        // Ctrl+Shift+S：全局唤起 + 命令面板
-        manager
-            .register(HotKey::new(
-                Some(Modifiers::CONTROL | Modifiers::SHIFT),
-                Code::KeyS,
-            ))
-            .map_err(|e| e.to_string())?;
-        Ok(manager)
+    pub fn active_wake_hotkey(&self) -> Option<u32> {
+        self.wake_hotkey.as_ref().map(|hotkey| hotkey.key.id())
     }
+}
+
+struct RegisteredHotkey {
+    manager: GlobalHotKeyManager,
+    key: HotKey,
+}
+
+impl RegisteredHotkey {
+    fn new(key: HotKey, label: &str) -> Result<Self, String> {
+        let manager = GlobalHotKeyManager::new().map_err(|e| e.to_string())?;
+        manager.register(key).map_err(|e| match e {
+            global_hotkey::Error::AlreadyRegistered(_) => tf("快捷键 {key} 已被占用。", &[label]),
+            _ => tf("无法注册快捷键 {key}：{e}", &[label, &e.to_string()]),
+        })?;
+        Ok(Self { manager, key })
+    }
+}
+
+impl Drop for RegisteredHotkey {
+    fn drop(&mut self) {
+        if let Err(e) = self.manager.unregister(self.key) {
+            log::warn!("注销全局热键失败：{e}");
+        }
+    }
+}
+
+fn parse_wake_hotkey(text: &str) -> Result<HotKey, String> {
+    let parts: Vec<_> = text
+        .split('+')
+        .map(|part| {
+            let part = part.trim();
+            if part.eq_ignore_ascii_case("win") {
+                "Super"
+            } else {
+                part
+            }
+        })
+        .collect();
+    parts
+        .join("+")
+        .parse::<HotKey>()
+        .ok()
+        .filter(|key| {
+            key.mods
+                .intersects(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SUPER)
+        })
+        .ok_or_else(|| t("请输入带 Ctrl、Alt 或 Win 的组合键，例如 Ctrl+Shift+S。").to_string())
+}
+
+fn hotkey_label(key: HotKey) -> String {
+    let mut parts = Vec::new();
+    for (modifier, label) in [
+        (Modifiers::CONTROL, "Ctrl"),
+        (Modifiers::ALT, "Alt"),
+        (Modifiers::SHIFT, "Shift"),
+        (Modifiers::SUPER, "Win"),
+    ] {
+        if key.mods.contains(modifier) {
+            parts.push(label);
+        }
+    }
+    let key = key.key.to_string();
+    let label = key
+        .strip_prefix("Key")
+        .or_else(|| key.strip_prefix("Digit"))
+        .filter(|suffix| suffix.len() == 1)
+        .unwrap_or(&key);
+    parts.push(label);
+    parts.join("+")
+}
+
+pub fn save_wake_hotkey(cx: &mut App, input: Option<&str>) -> Result<(), String> {
+    let state = AppState::global_mut(cx);
+    let native = state
+        .native
+        .as_mut()
+        .ok_or_else(|| t("当前无法注册全局快捷键。").to_string())?;
+    let key = input.map(parse_wake_hotkey).transpose()?;
+    let keep_registration = key.map(|key| key.id()) == native.active_wake_hotkey();
+    // 新热键先注册。保存失败会释放新注册，旧热键继续生效。
+    let pending = match key.filter(|_| !keep_registration) {
+        Some(key) => Some(RegisteredHotkey::new(key, &hotkey_label(key))?),
+        None => None,
+    };
+    let label = key.map(hotkey_label);
+    settings_cmd::update_settings(&state.store, |settings| settings.wake_hotkey = label)
+        .map_err(|e| tf("设置保存失败：{e}", &[&e.to_string()]))?;
+    if !keep_registration {
+        native.wake_hotkey = pending;
+    }
+    Ok(())
 }
 
 /// 首次运行释放内嵌图标到 data/tray-icon.ico（内容不一致才重写）
@@ -161,10 +300,10 @@ pub fn hide_main_window(window: &Window) {
     }
 }
 
-/// 最小化到托盘轮询（150ms 泵内调用）：设置开启且窗口被最小化时，
+/// 最小化到托盘：设置开启且窗口被最小化时，
 /// 先 SW_RESTORE 还原到正常尺寸（下次唤回不是最小化态），再 SW_HIDE 到托盘。
 /// 已在托盘隐藏态（不可见）则跳过，保证幂等
-pub fn poll_minimize_to_tray(window: &Window, cx: &App) {
+fn minimize_to_tray(window: &Window, cx: &App) {
     let state = AppState::global(cx);
     if state.native.is_none() || !state.store.lock().settings.minimize_to_tray {
         return;
@@ -187,68 +326,100 @@ pub fn poll_minimize_to_tray(window: &Window, cx: &App) {
     }
 }
 
-/// 启动事件轮询泵（150ms）：托盘点击 / 菜单命令 / 全局热键 → GPUI 主循环
-///
-/// 轮询任务关联主窗口，窗口销毁时停止。
-pub fn start_event_pump(window: &mut Window, cx: &mut Context<SapApp>) {
-    cx.spawn_in(window, async move |_, window| loop {
-        window
-            .background_executor()
-            .timer(Duration::from_millis(150))
-            .await;
-        // 托盘退出会读 SapApp，直接更新窗口，避免在 SapApp 更新期间重入。
-        let result = window.update(poll_events);
-        if result.is_err() {
-            break;
+/// GPUI 主线程按到达顺序消费事件，主窗口释放任务时关闭接收端。
+pub fn start_event_pump(window: &Window, cx: &mut Context<SapApp>) -> Task<()> {
+    let Some(events) = AppState::global_mut(cx)
+        .native
+        .as_mut()
+        .and_then(|native| native.events.take())
+    else {
+        return Task::ready(());
+    };
+    // GPUI 的 Windows 平台会在最小化及隐藏时报告 Hidden。事件处理前再查 HWND，
+    // 确保窗口仍处于最小化状态，并避免在 visibility observer 中同步切换窗口状态。
+    let visibility_sub = window.observe_window_visibility(|visibility, _, _| {
+        if visibility == WindowVisibility::Hidden {
+            send_event(NativeEvent::Minimized);
+        }
+    });
+    cx.spawn_in(window, async move |_, window| {
+        let _visibility = visibility_sub;
+        while let Ok(event) = events.recv().await {
+            // 直接更新窗口，退出时可读取 SapApp 以检查当前面板与登录状态。
+            if window
+                .update(|window, cx| handle_event(event, window, cx))
+                .ok()
+                != Some(true)
+            {
+                break;
+            }
         }
     })
-    .detach();
 }
 
-/// 处理一批原生事件 + 按需刷新托盘菜单（GPUI 主线程执行）
-fn poll_events(window: &mut Window, cx: &mut App) {
-    // 1) 托盘图标事件：左键松开 → 从托盘唤回窗口（隐藏态先 SW_SHOW）
-    for event in TrayIconEvent::receiver().try_iter() {
-        if matches!(
-            event,
-            TrayIconEvent::Click {
-                button: TrayMouseButton::Left,
-                button_state: TrayMouseButtonState::Up,
-                ..
-            }
-        ) {
+fn handle_event(event: NativeEvent, window: &mut Window, cx: &mut App) -> bool {
+    if crate::exit_started(cx) {
+        return false;
+    }
+    match event {
+        NativeEvent::Show => show_main_window(window),
+        NativeEvent::Quit => {
+            // 先唤回托盘窗口，让未保存确认能够显示。
             show_main_window(window);
+            crate::exit_window(window, cx);
         }
-    }
-
-    // 2) 全局热键：唤起窗口 + 命令面板（锁定时仅唤起，引导解锁）
-    for event in GlobalHotKeyEvent::receiver().try_iter() {
-        if event.state == HotKeyState::Pressed {
-            show_main_window(window);
-            if let Some(page) = main_page(cx).filter(|_| !window.has_active_dialog(cx)) {
-                crate::ui::command_palette::open_command_palette_dialog(
-                    page.downgrade(),
-                    window,
-                    cx,
-                );
+        NativeEvent::Hotkey(id) => {
+            let active = AppState::global(cx)
+                .native
+                .as_ref()
+                .and_then(NativeIntegration::active_wake_hotkey);
+            if active == Some(id) {
+                // 解锁时仅打开快速登录窗口，锁定时唤回主窗口。
+                if let Some(page) = main_page(cx) {
+                    crate::ui::open_quick_login(page.downgrade(), window, cx);
+                } else {
+                    show_main_window(window);
+                }
             }
         }
+        NativeEvent::Minimized => minimize_to_tray(window, cx),
     }
+    !crate::exit_started(cx)
+}
 
-    // 3) 托盘菜单命令
-    for event in MenuEvent::receiver().try_iter() {
-        let id = event.id.0.clone();
-        match id.as_str() {
-            "show" => show_main_window(window),
-            "quit" => {
-                // 先唤回托盘窗口，让未保存确认能够显示。
-                show_main_window(window);
-                crate::exit_window(window, cx);
-            }
-            _ => {}
+#[cfg(test)]
+mod tests {
+    use super::{hotkey_label, parse_wake_hotkey, RegisteredHotkey};
+
+    #[test]
+    fn wake_hotkey_accepts_windows_modifiers_and_rejects_plain_keys() {
+        for (input, expected) in [
+            ("Shift + ctrl + s", "Ctrl+Shift+S"),
+            ("Win+Alt+9", "Alt+Win+9"),
+            ("Alt+F7", "Alt+F7"),
+        ] {
+            let key = parse_wake_hotkey(input).unwrap();
+            assert_eq!(hotkey_label(key), expected);
+            assert_eq!(parse_wake_hotkey(expected).unwrap(), key);
+        }
+        for invalid in ["", "A", "Shift+S", "Ctrl+", "Ctrl+S+T"] {
+            assert!(parse_wake_hotkey(invalid).is_err(), "{invalid:?}");
         }
     }
 
-    // 4) 最小化到托盘：设置开启时把最小化窗口转入托盘隐藏
-    poll_minimize_to_tray(window, cx);
+    #[test]
+    fn wake_hotkey_conflict_preserves_registration_and_drop_releases_it() {
+        // 组合键刻意选用测试用功能键，避免接管用户已配置的默认热键。
+        let label = "Ctrl+Alt+Shift+F23";
+        let key = parse_wake_hotkey(label).unwrap();
+        let active = RegisteredHotkey::new(key, label).unwrap();
+        for _ in 0..2 {
+            let error = RegisteredHotkey::new(key, label)
+                .err()
+                .expect("expected a conflict");
+            assert!(error.contains(label));
+        }
+        drop(active);
+        assert!(RegisteredHotkey::new(key, label).is_ok());
+    }
 }

@@ -8,7 +8,6 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
-    switch::Switch,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -18,7 +17,7 @@ use sap_backend::models::Credential;
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use super::main_page::MainPage;
-use super::tokens::env_soft_colors;
+use super::tokens::{self, env_soft_colors};
 
 /// 环境标签文案（副标题 chip，颜色+文字双编码）；未分组不显示标签
 pub fn env_label(env: &str) -> Option<&'static str> {
@@ -79,6 +78,8 @@ pub fn render_card(
     wide: bool,
     compact: bool,
     just_copied: bool,
+    shows_in_simple: bool,
+    saving_list_change: bool,
     // 正在登录的凭据 ID（匹配的卡片按钮显示「登录中…」并禁用）
     logging_in_id: Option<&str>,
     weak: &WeakEntity<MainPage>,
@@ -90,18 +91,21 @@ pub fn render_card(
         .clone()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| cred.connection_id.clone());
-    let shows_in_simple = !crate::state::AppState::global(cx)
-        .store
-        .lock()
-        .settings
-        .hidden_in_simple
-        .contains(&cred.id);
     let hint = login_disabled_hint(cred);
     let login_disabled = hint.is_some();
     let is_logging = logging_in_id == Some(id.as_str());
     let is_fav = cred.is_favorite;
-    let (avatar_bg, avatar_text_c) = env_soft_colors(&cred.environment, cx);
-    let env_label_text = env_label(&cred.environment);
+    let (env_bg, env_color) = env_soft_colors(&cred.environment, cx);
+    let environment = || {
+        div()
+            .flex_none()
+            .rounded(px(tokens::R_INNER))
+            .px_1()
+            .text_size(px(tokens::TS_BASE))
+            .bg(env_bg)
+            .text_color(env_color)
+            .child(env_label(&cred.environment).unwrap_or_else(|| t("未分类")))
+    };
     let avatar_text: String = (if cred.system_id.is_empty() {
         display_name.clone()
     } else {
@@ -145,16 +149,6 @@ pub fn render_card(
     } else {
         cred.username.clone()
     };
-    let gui = if cred
-        .sap_gui_path
-        .as_deref()
-        .is_some_and(|path| !path.is_empty())
-    {
-        t("单独指定")
-    } else {
-        t("本机默认")
-    };
-
     div()
         .id(format!("cred-card-{}", cred.id))
         .debug_selector(|| "full-connection-row".into())
@@ -164,8 +158,8 @@ pub fn render_card(
         .relative()
         .overflow_hidden()
         .h(row_height)
-        .px_3()
-        .gap_2()
+        .px_4()
+        .gap_3()
         .cursor_pointer()
         .border_b_1()
         .border_color(cx.theme().border)
@@ -229,18 +223,24 @@ pub fn render_card(
                         }),
                 )
                 .item(
-                    PopupMenuItem::new(pin_label).on_click(move |_, window, cx| {
-                        if let Some(page) = w2.upgrade() {
-                            page.update(cx, |p, cx| p.toggle_pin(c2.clone(), window, cx));
-                        }
-                    }),
+                    PopupMenuItem::new(pin_label)
+                        .disabled(saving_list_change)
+                        .on_click(move |_, window, cx| {
+                            if let Some(page) = w2.upgrade() {
+                                page.update(cx, |p, cx| p.toggle_pin(c2.clone(), window, cx));
+                            }
+                        }),
                 )
                 .item(
-                    PopupMenuItem::new(fav_label).on_click(move |_, window, cx| {
-                        if let Some(page) = w3.upgrade() {
-                            page.update(cx, |p, cx| p.toggle_favorite(c3.clone(), window, cx));
-                        }
-                    }),
+                    PopupMenuItem::new(fav_label)
+                        .disabled(saving_list_change)
+                        .on_click(move |_, window, cx| {
+                            if let Some(page) = w3.upgrade() {
+                                page.update(cx, |p, cx| {
+                                    p.toggle_favorite(c3.clone(), window, cx)
+                                });
+                            }
+                        }),
                 )
                 .item(
                     PopupMenuItem::new(t("编辑")).on_click(move |_, window, cx| {
@@ -263,7 +263,8 @@ pub fn render_card(
                         }
                     }),
                 )
-                .item(visibility_item(weak.clone(), id.clone(), shows_in_simple))
+                .item(visibility_item(weak.clone(), id.clone(), shows_in_simple)
+                    .disabled(saving_list_change))
                 .item(config_export_item(id.clone()))
                 .separator()
                 .item(
@@ -317,26 +318,27 @@ pub fn render_card(
             h_flex()
                 .flex_1()
                 .min_w_0()
-                .gap_2()
+                .gap_3()
                 .when(wide, |cell| {
                     cell.child(
                         h_flex()
-                            .size_8()
+                            .size(px(36.))
                             .flex_none()
                             .justify_center()
                             .rounded(px(8.))
-                            .bg(avatar_bg)
-                            .child(system_avatar(cred, &display_name, px(16.), avatar_text_c)),
+                            .bg(cx.theme().sidebar)
+                            .child(system_avatar(cred, &display_name, px(16.), cx.theme().primary)),
                     )
                 })
                 .child(
                     v_flex()
+                        .flex_1()
                         .min_w_0()
                         .gap(px(2.))
                         .child(
                             div()
                                 .truncate()
-                                .text_size(px(14.))
+                                .text_size(px(tokens::TS_LG))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(display_name.clone()),
                         )
@@ -344,22 +346,14 @@ pub fn render_card(
                             h_flex()
                                 .min_w_0()
                                 .gap_2()
-                                .text_size(px(11.))
+                                .text_size(px(tokens::TS_BASE))
                                 .child(
                                     div()
                                         .truncate()
                                         .text_color(cx.theme().muted_foreground)
                                         .child(avatar_text),
                                 )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .rounded(px(4.))
-                                        .px_1()
-                                        .bg(avatar_bg)
-                                        .text_color(avatar_text_c)
-                                        .child(env_label_text.unwrap_or_else(|| t("未分类"))),
-                                ),
+                                .when(!wide, |line| line.child(environment())),
                         ),
                 ),
         )
@@ -372,56 +366,31 @@ pub fn render_card(
                 .child(
                     div()
                         .truncate()
-                        .text_size(px(13.))
+                        .text_size(px(tokens::TS_MD))
                         .font_weight(FontWeight::MEDIUM)
-                        .child(client),
+                        .child(username),
                 )
                 .child(
                     div()
                         .truncate()
-                        .text_size(px(11.))
+                        .text_size(px(tokens::TS_BASE))
                         .text_color(cx.theme().muted_foreground)
-                        .child(username),
+                        .child(tf("集团 {client}", &[&client])),
                 ),
         )
         .when(wide, |row| {
             row.child(
-                div()
-                    .w(px(GUI_WIDTH))
+                h_flex()
+                    .debug_selector(|| "full-connection-environment".into())
+                    .w(px(ENV_WIDTH))
                     .flex_none()
-                    .truncate()
-                    .text_size(px(12.))
-                    .text_color(cx.theme().muted_foreground)
-                    .child(gui),
+                    .child(environment()),
             )
         })
-        .child(
-            h_flex()
-                .w(px(SIMPLE_WIDTH))
-                .flex_none()
-                .justify_center()
-                .child(
-                    Switch::new(format!("simple-visibility-{id}"))
-                        .small()
-                        .checked(shows_in_simple)
-                        .accessibility_label(tf("在精简模式显示 {name}", &[&display_name]))
-                        .on_click({
-                            let weak = weak.clone();
-                            let id = id.clone();
-                            move |_, window, cx| {
-                                cx.stop_propagation();
-                                if let Some(page) = weak.upgrade() {
-                                    page.update(cx, |page, cx| {
-                                        page.toggle_simple_visibility(id.clone(), window, cx)
-                                    });
-                                }
-                            }
-                        }),
-                ),
-        )
         // 登录与更多操作保持固定列宽。
         .child(
             h_flex()
+                .debug_selector(|| "full-connection-actions".into())
                 .flex_none()
                 .w(px(ACTIONS_WIDTH))
                 .justify_end()
@@ -446,7 +415,8 @@ pub fn render_card(
                         .gap_3()
                         .child(
                             Button::new(format!("card-login-{id}"))
-                                .outline()
+                                .ghost()
+                                .text_color(cx.theme().primary)
                                 .small()
                                 .when(login_disabled, |btn| btn.text_color(cx.theme().warning))
                                 .label(if is_logging {
@@ -520,7 +490,7 @@ pub fn render_card(
                                                 weak.clone(),
                                                 id.clone(),
                                                 shows_in_simple,
-                                            ),
+                                            ).disabled(saving_list_change),
                                         )
                                     }
                                 })
@@ -531,12 +501,11 @@ pub fn render_card(
 }
 
 pub(super) const CHECK_WIDTH: f32 = 22.;
-pub(super) const GUI_WIDTH: f32 = 100.;
-pub(super) const SIMPLE_WIDTH: f32 = 68.;
-pub(super) const ACTIONS_WIDTH: f32 = 116.;
+pub(super) const ACTIONS_WIDTH: f32 = 104.;
+pub(super) const ENV_WIDTH: f32 = 78.;
 
 pub(super) fn account_width(wide: bool) -> f32 {
-    if wide { 138. } else { 80. }
+    if wide { 128. } else { 92. }
 }
 
 pub(super) fn custom_icon_character(value: &str) -> Option<&str> {
