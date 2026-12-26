@@ -5,4 +5,4 @@
 - packaging/ 包含 Windows 安装包配置和连接示例。
 - vendor/ 包含工作区使用的依赖补丁及第三方许可证。
 
-[项目首页](../README.md) · [使用说明](docs/USAGE.md) · [构建指南](docs/BUILDING.md)
+[项目首页](../README.md) · [使用说明](docs/USAGE.md) · [构建指南](docs/BUILDING.md) · [性能优化](docs/PERFORMANCE.md)
