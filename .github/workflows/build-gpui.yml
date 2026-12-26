@@ -46,13 +46,34 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+
+          function Get-InstallerDependency {
+            param([string]$Uri, [string]$OutFile)
+
+            $maxAttempts = 4
+            $delaySeconds = 2
+            for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+              try {
+                Invoke-WebRequest -Uri $Uri -OutFile $OutFile -ErrorAction Stop
+                return
+              } catch {
+                $status = [int]$_.Exception.Response.StatusCode
+                $retryable = $status -eq 429 -or ($status -ge 500 -and $status -lt 600)
+                if (-not $retryable -or $attempt -eq $maxAttempts) { throw }
+                Write-Warning "Download of $(Split-Path -Leaf $OutFile) returned HTTP $status (attempt $attempt/$maxAttempts). Retrying in $delaySeconds seconds."
+                Start-Sleep -Seconds $delaySeconds
+                $delaySeconds *= 2
+              }
+            }
+          }
+
           $innoVersion = '6.7.4'
           $innoTag = 'is-' + $innoVersion.Replace('.', '_')
           $innoDir = Join-Path $env:RUNNER_TEMP 'sap-login-manager-inno'
           $innoInstaller = Join-Path $env:RUNNER_TEMP "innosetup-$innoVersion.exe"
           $chinese = Join-Path $env:RUNNER_TEMP 'ChineseSimplified.isl'
-          Invoke-WebRequest -Uri "https://github.com/jrsoftware/issrc/releases/download/$innoTag/innosetup-$innoVersion.exe" -OutFile $innoInstaller
-          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/jrsoftware/issrc/$innoTag/Files/Languages/Unofficial/ChineseSimplified.isl" -OutFile $chinese
+          Get-InstallerDependency -Uri "https://github.com/jrsoftware/issrc/releases/download/$innoTag/innosetup-$innoVersion.exe" -OutFile $innoInstaller
+          Get-InstallerDependency -Uri "https://raw.githubusercontent.com/jrsoftware/issrc/$innoTag/Files/Languages/Unofficial/ChineseSimplified.isl" -OutFile $chinese
           $process = Start-Process -FilePath $innoInstaller -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', ('/DIR="' + $innoDir + '"') -WindowStyle Hidden -Wait -PassThru
           if ($process.ExitCode -ne 0) { throw "Inno Setup installation failed with exit code $($process.ExitCode)." }
           $compiler = (Resolve-Path -LiteralPath (Join-Path $innoDir 'ISCC.exe')).Path
