@@ -28,8 +28,8 @@ preview-data/
 sap-credentials-*.json
 *.lnk
 *.sapconfig
-!/gpui-version/packaging/example.sapconfig
+!/packaging/example.sapconfig
 
 # Local screenshots and handover notes
 app-screenshot-*.png
-/gpui-version/docs/登录管理器改版/
+/docs/登录管理器改版/

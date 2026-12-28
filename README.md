@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="gpui-version/app/icons/login-manager-v2.png" width="88" alt="SAP 登录管理器图标">
+  <img src="app/icons/login-manager-v2.png" width="88" alt="SAP 登录管理器图标">
 </p>
 
 <h1 align="center">SAP 登录管理器</h1>
@@ -8,8 +8,8 @@
 
 <p align="center">
   <a href="https://github.com/KylinYZ/sap-login-manager/releases/latest"><strong>下载最新版</strong></a> ·
-  <a href="gpui-version/docs/USAGE.md">使用说明</a> ·
-  <a href="gpui-version/docs/BUILDING.md">构建指南</a> ·
+  <a href="docs/USAGE.md">使用说明</a> ·
+  <a href="docs/BUILDING.md">构建指南</a> ·
   <a href="https://github.com/KylinYZ/sap-login-manager/issues">问题反馈</a>
 </p>
 
@@ -46,6 +46,7 @@
 | 按分组和环境筛选 | 输入 `grp:采购 env:开发`，查找分组名称含“采购”的开发环境连接。搜索会同时应用当前的分组和环境筛选。 |
 | 一次打开多个系统 | 勾选连接后点击「批量登录」。在「设置 → 登录」调整启动间隔。每个系统的认证结果以 SAP GUI 为准。 |
 | 导入 Windows 快捷方式 | 选择「⋯ → 导入快捷方式」，打开指向 `sapshcut.exe` 的 `.lnk` 文件，核对预览后导入并补填密码。 |
+| 导入 BAT/CMD 脚本 | 选择「⋯ → 导入 BAT 脚本」，核对脚本中的 `sapshcut` 登录参数后导入。 |
 
 ### 常用快捷键
 
@@ -59,9 +60,9 @@
 
 ## 共享连接与备份数据
 
-**给同事分享连接。** 勾选连接，点击「导出连接配置」生成 `.sapconfig`。接收者通过「导入连接配置」预览并导入，再填写自己的账号信息。文件包含系统地址和集团等参数，请按组织规定分享。[查看虚构数据示例](gpui-version/packaging/example.sapconfig)
+**给同事分享连接。** 勾选连接，点击「导出连接配置」生成 `.sapconfig`。接收者通过「导入连接配置」预览并导入，再填写自己的账号信息。文件包含系统地址和集团等参数，请按组织规定分享。[查看虚构数据示例](packaging/example.sapconfig)
 
-**换电脑或升级。** 通过「⋯ → 退出」或托盘菜单完全退出应用，备份整个 `data` 目录。从便携版切换到安装版时，先备份两边的数据，再按迁移步骤操作。打开原有凭据库需要原主密码。[备份与迁移步骤](gpui-version/docs/USAGE.md#备份和迁移个人数据)
+**换电脑或升级。** 通过「⋯ → 退出」或托盘菜单完全退出应用，备份整个 `data` 目录。从便携版切换到安装版时，先备份两边的数据，再按迁移步骤操作。打开原有凭据库需要原主密码。[备份与迁移步骤](docs/USAGE.md#备份和迁移个人数据)
 
 > [!WARNING]
 > 个人备份导出的 JSON 和 BAT 文件可能包含明文密码。请存放在受控位置，避免上传到代码仓库、附在问题反馈中或发给他人。
@@ -85,7 +86,7 @@
 <details>
 <summary>点击登录后，SAP GUI 没有启动怎么办？</summary>
 
-先在 SAP Logon 中手动连接目标系统，检查网络和账号状态。如果可以手动登录，在「设置 → 登录 → SAP Logon 路径」中填写 SAP 安装目录或 `saplogon.exe` 的完整路径。留空时应用会自动检测。
+先在 SAP Logon 中手动连接目标系统，检查网络和账号状态。如果应用未自动检测到 SAP GUI，在「设置 → 登录 → SAP GUI 安装路径」中填写安装目录或 `sapshcut.exe` 的完整路径。已有的 `saplogon.exe` 设置也能定位同目录下的 `sapshcut.exe`。
 
 </details>
 
@@ -107,6 +108,8 @@
 
 ## 源码与许可
 
-本仓库维护 Rust + GPUI 桌面版。`app` 包含界面与 Windows 集成，`backend` 负责连接管理、凭据存储和 SAP 调用。[桌面端源码](gpui-version/app) · [后端源码](gpui-version/backend) · [Windows 构建指南](gpui-version/docs/BUILDING.md)
+仓库根目录是 Rust + GPUI 桌面版的 Cargo 工作区。`app` 包含界面与 Windows 集成，`backend` 负责连接管理、凭据存储和 SAP 调用。[桌面端源码](app) · [后端源码](backend) · [Windows 构建指南](docs/BUILDING.md)
+
+Windows 安装器配置在 [packaging/](packaging)，依赖补丁在 [vendor/](vendor)，Win7 测试版源码在 [legacy/win7/](legacy/win7)。
 
 项目基于上游 SAP Login Manager 继续维护，采用 MIT 许可证。[上游项目](https://github.com/sfhzyq/SAP-Login-Manager) · [许可证](LICENSE)

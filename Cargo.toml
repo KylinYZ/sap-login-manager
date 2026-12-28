@@ -1,9 +1,10 @@
 [workspace]
 members = ["backend", "app"]
+exclude = ["legacy/win7"]
 resolver = "2"
 
 [workspace.package]
-version = "1.8.1"
+version = "1.8.2"
 edition = "2021"
 # BeautifulRust lints 的 allow_attributes* 需要 #[expect]（Rust 1.81+）；
 # clear_poison 需要 1.77+。自有代码已使用 slice::as_chunks（1.88 稳定，

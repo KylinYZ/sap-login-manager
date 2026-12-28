@@ -1,4 +1,4 @@
-use std::process::Command;
+use std::{path::Path, process::Command};
 use thiserror::Error;
 // v5 Should #15：登录链路里含明文密码的中间缓冲，析构时自动清零
 use zeroize::Zeroizing;
@@ -115,31 +115,29 @@ pub struct SapLoginParams {
     pub post_login_action: Option<String>,
     /// 登录后动作类型: "transaction" | "report" | "command"
     pub post_login_action_type: Option<String>,
-    /// 用户设置中的 SAP 路径（可为安装目录或 saplogon.exe 完整路径）；
+    /// 用户设置中的 SAP 路径（安装目录或 SAP 启动程序的完整路径）；
     /// None/空/无效则回落自动检测。优先级：用户设置 > 自动检测
     pub custom_sap_path: Option<String>,
     pub bound_sap_gui_path: Option<String>,
 }
 
-/// 归一化用户设置路径：填目录则拼 exe 名，填 exe 直接用；只有文件实际存在才返回 Some。
-///
-/// 修复「填了目录不生效」：设置值不再要求必须是完整 exe 路径。
+/// 设置项定位安装目录，调用者决定使用同目录下的哪个 SAP 启动程序。
 pub fn resolve_custom_path(custom: Option<&str>, exe_name: &str) -> Option<String> {
-    let p = custom?.trim();
-    if p.is_empty() {
+    let path = Path::new(custom?.trim().trim_matches('"'));
+    if path.as_os_str().is_empty() {
         return None;
     }
-    let pb = std::path::PathBuf::from(p);
-    if pb.is_file() {
-        return Some(pb.to_string_lossy().to_string());
-    }
-    if pb.is_dir() {
-        let exe = pb.join(exe_name);
-        if exe.is_file() {
-            return Some(exe.to_string_lossy().to_string());
-        }
-    }
-    None
+    let dir = if path.is_dir() {
+        path
+    } else if path.file_name().is_some_and(|name| {
+        name.eq_ignore_ascii_case("saplogon.exe") || name.eq_ignore_ascii_case("sapshcut.exe")
+    }) {
+        path.parent()?
+    } else {
+        return None;
+    };
+    let exe = std::path::absolute(dir.join(exe_name)).ok()?;
+    exe.is_file().then(|| exe.to_string_lossy().into_owned())
 }
 
 /// Validate a concrete launcher before using any credentials.
@@ -188,7 +186,7 @@ pub fn installed_gui_launchers() -> Vec<std::path::PathBuf> {
 
 /// 直接打开 SAP Logon（不带登录参数）
 pub fn open_sap_logon(custom_path: Option<&str>) -> Result<(), SapAutomationError> {
-    // 优先级：用户设置（目录或 exe 均可）> 自动检测
+    // 与一键登录共用安装目录设置，这里打开 SAP Logon 列表。
     let saplogon_path = match resolve_custom_path(custom_path, "saplogon.exe") {
         Some(p) => p,
         None => find_saplogon()?,
@@ -213,9 +211,7 @@ pub fn open_sap_logon(custom_path: Option<&str>) -> Result<(), SapAutomationErro
 /// - 通过 CreateProcessW 直接传参（raw_arg 不做自动引号包裹），
 ///   不再生成 .bat 临时文件，消除命令注入风险和明文密码磁盘残留。
 pub fn login_to_sap(params: &SapLoginParams) -> Result<(), SapAutomationError> {
-    // 优先级：用户设置（目录或 exe 均可）> 自动检测。
-    // 修复：此前登录链路完全不读设置中的 SAP Logon 路径，D 盘安装等
-    // 自动检测失败的场景即使填了设置也不生效。
+    // 优先级：连接绑定 > 全局安装目录设置 > 自动检测。
     let sapshcut_path = if let Some(path) = &params.bound_sap_gui_path {
         validate_gui_launcher(path)?.to_string_lossy().into_owned()
     } else {
@@ -474,6 +470,30 @@ fn sap_installation_candidates(exe_name: &str) -> Vec<std::path::PathBuf> {
     use winreg::{RegKey, enums::*};
 
     let mut candidates = Vec::new();
+    let other_exe = if exe_name == "sapshcut.exe" {
+        "saplogon.exe"
+    } else {
+        "sapshcut.exe"
+    };
+    // App Paths 可定位安装在任意盘符的 GUI。有些安装只注册其中一个启动程序。
+    for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        let root = RegKey::predef(hive);
+        for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
+            for registered_exe in [exe_name, other_exe] {
+                let key_path = format!(
+                    r"Software\Microsoft\Windows\CurrentVersion\App Paths\{registered_exe}"
+                );
+                if let Ok(key) = root.open_subkey_with_flags(key_path, KEY_READ | view) {
+                    if let Ok(value) = key.get_value::<String, _>("") {
+                        if let Some(path) = app_path_candidate(&value, registered_exe, exe_name) {
+                            candidates.push(path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
         for registry_path in [
@@ -525,41 +545,37 @@ fn sap_installation_candidates(exe_name: &str) -> Vec<std::path::PathBuf> {
     candidates
 }
 
+#[cfg(windows)]
+fn app_path_candidate(
+    value: &str,
+    registered_exe: &str,
+    exe_name: &str,
+) -> Option<std::path::PathBuf> {
+    // App Paths 的默认值是 EXE 的完整路径，也可能含 %ProgramFiles% 等变量。
+    let mut parts = value.trim().trim_matches('"').split('%');
+    let mut expanded = parts.next()?.to_owned();
+    while let Some(name) = parts.next() {
+        let suffix = parts.next()?;
+        expanded.push_str(&std::env::var(name).ok()?);
+        expanded.push_str(suffix);
+    }
+    let path = Path::new(&expanded);
+    if !path.is_absolute() || !path.file_name()?.eq_ignore_ascii_case(registered_exe) {
+        return None;
+    }
+    Some(path.with_file_name(exe_name))
+}
+
 /// 查找 SAP 可执行文件（公共逻辑）
 #[cfg(windows)]
 fn find_sap_executable(exe_name: &str) -> Result<String, SapAutomationError> {
-    if let Some(path) = sap_installation_candidates(exe_name)
+    let search_path = std::env::var_os("PATH").unwrap_or_default();
+    sap_installation_candidates(exe_name)
         .into_iter()
-        .find(|path| path.is_file())
-    {
-        return Ok(path.to_string_lossy().into_owned());
-    }
-
-    // 3. 使用 WHERE 命令搜索 PATH 环境变量
-    // CREATE_NO_WINDOW：GUI 进程派生控制台程序（where.exe）默认会分配新控制台，
-    // 导致「登录时弹出黑色 cmd 窗口一闪而过」，必须显式抑制。
-    if let Ok(output) = {
-        let mut cmd = std::process::Command::new("where");
-        cmd.arg(exe_name);
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        cmd.output()
-    } {
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            if let Some(first_line) = stdout.lines().next() {
-                let path = first_line.trim();
-                if !path.is_empty() && std::path::Path::new(path).exists() {
-                    return Ok(path.to_string());
-                }
-            }
-        }
-    }
-
-    Err(SapAutomationError::NotFound)
+        .chain(std::env::split_paths(&search_path).map(|dir| dir.join(exe_name)))
+        .find(|path| path.is_absolute() && path.is_file())
+        .map(|path| path.to_string_lossy().into_owned())
+        .ok_or(SapAutomationError::NotFound)
 }
 
 /// 查找 SAP Logon 可执行文件
@@ -570,7 +586,7 @@ fn find_saplogon() -> Result<String, SapAutomationError> {
 
 /// 查找 sapshcut.exe（SAP 命令行自动登录工具）
 #[cfg(target_os = "windows")]
-fn find_sapshcut() -> Result<String, SapAutomationError> {
+pub(crate) fn find_sapshcut() -> Result<String, SapAutomationError> {
     find_sap_executable("sapshcut.exe")
 }
 
@@ -580,13 +596,53 @@ fn find_saplogon() -> Result<String, SapAutomationError> {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn find_sapshcut() -> Result<String, SapAutomationError> {
+pub(crate) fn find_sapshcut() -> Result<String, SapAutomationError> {
     Err(SapAutomationError::NotFound)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::quote_value_part;
+    use super::{quote_value_part, resolve_custom_path};
+
+    #[test]
+    fn configured_launcher_uses_the_requested_exe_from_the_install_directory() {
+        let dir = std::env::temp_dir().join(format!("slm-gui-path-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let logon = dir.join("saplogon.exe");
+        let shortcut = dir.join("sapshcut.exe");
+        let unrelated = dir.join("unrelated.exe");
+        std::fs::File::create(&logon).unwrap();
+        std::fs::File::create(&unrelated).unwrap();
+        let without_shortcut = resolve_custom_path(logon.to_str(), "sapshcut.exe");
+
+        std::fs::File::create(&shortcut).unwrap();
+        let from_legacy = resolve_custom_path(logon.to_str(), "sapshcut.exe");
+        let from_directory = resolve_custom_path(dir.to_str(), "sapshcut.exe");
+        let open_list = resolve_custom_path(shortcut.to_str(), "saplogon.exe");
+        let from_unrelated = resolve_custom_path(unrelated.to_str(), "sapshcut.exe");
+        for file in [&logon, &shortcut, &unrelated] {
+            std::fs::remove_file(file).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
+
+        assert_eq!(without_shortcut, None);
+        assert_eq!(from_legacy.as_deref(), shortcut.to_str());
+        assert_eq!(from_directory.as_deref(), shortcut.to_str());
+        assert_eq!(open_list.as_deref(), logon.to_str());
+        assert_eq!(from_unrelated, None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn app_paths_can_find_sapshcut_from_a_d_drive_saplogon_registration() {
+        let registered = r#""D:\SAP Front End\SAPgui\saplogon.exe""#;
+        let candidate = super::app_path_candidate(registered, "saplogon.exe", "sapshcut.exe");
+        assert_eq!(
+            candidate,
+            Some(std::path::PathBuf::from(r"D:\SAP Front End\SAPgui\sapshcut.exe"))
+        );
+        assert!(super::app_path_candidate("saplogon.exe", "saplogon.exe", "sapshcut.exe").is_none());
+    }
 
     #[test]
     fn wraps_only_value_part_when_spaces_present() {

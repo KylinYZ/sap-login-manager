@@ -251,6 +251,7 @@ fn en_lookup(key: &'static str) -> &'static str {
         "系统连接" => "System connections",
         "新增连接" => "New connection",
         "导入快捷方式" => "Import shortcut",
+        "导入 BAT 脚本" => "Import BAT scripts",
         "无法导入快捷方式" => "Could not import shortcut",
         "请选择指向 sapshcut.exe 的 SAP 快捷方式。" => {
             "Select an SAP shortcut targeting sapshcut.exe."
@@ -353,7 +354,7 @@ fn en_lookup(key: &'static str) -> &'static str {
         "确认修改" => "Confirm",
         "分钟" => "min",
         "数据" => "Data",
-        "SAP Logon 路径" => "SAP Logon Path",
+        "SAP GUI 安装路径" => "SAP GUI installation path",
         "批量登录间隔" => "Batch Logon Interval",
         "秒" => "s",
         "天" => "days",
@@ -830,8 +831,8 @@ fn en_lookup(key: &'static str) -> &'static str {
         "留空则自动检测 saplogon.exe / sapshcut.exe" => {
             "Leave blank to auto-detect saplogon.exe / sapshcut.exe"
         }
-        "可填 SAP 安装目录（自动定位 saplogon/sapshcut）或 saplogon.exe 完整路径；留空则自动检测。登录与打开 SAP Logon 均以本设置优先。" => {
-            "Enter the SAP install directory (saplogon/sapshcut located automatically) or the full saplogon.exe path; leave blank to auto-detect. Both logon and Open SAP Logon prefer this setting."
+        "可填 SAP GUI 安装目录或 sapshcut.exe 完整路径。留空时自动检测，已有的 saplogon.exe 路径也可定位同目录的启动程序。" => {
+            "Enter the SAP GUI installation folder or full sapshcut.exe path. Leave blank to detect SAP GUI automatically. An existing saplogon.exe path also identifies the installation folder."
         }
         "批量登录多个凭据时的间隔时间" => {
             "Delay between batch logons of multiple credentials"

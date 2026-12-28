@@ -466,7 +466,7 @@ pub struct SapImportPage {
     warnings: Option<String>,
     gui_count: Option<usize>,
     committing: bool,
-    legacy: bool,
+    show_legacy_sources: bool,
     /// 导入表格
     table: Entity<TableState<ImportTableDelegate>>,
     filter_input: Entity<InputState>,
@@ -481,16 +481,23 @@ impl SapImportPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::create(weak_main, weak_app, false, window, cx)
+        Self::create(
+            weak_main,
+            weak_app,
+            super::ImportSource::SapConfig,
+            window,
+            cx,
+        )
     }
 
     pub(super) fn new_legacy(
         weak_main: WeakEntity<MainPage>,
         weak_app: WeakEntity<SapApp>,
+        source: super::ImportSource,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::create(weak_main, weak_app, true, window, cx)
+        Self::create(weak_main, weak_app, source, window, cx)
     }
 
     pub(super) fn is_committing(&self, cx: &App) -> bool {
@@ -504,7 +511,7 @@ impl SapImportPage {
     fn create(
         weak_main: WeakEntity<MainPage>,
         weak_app: WeakEntity<SapApp>,
-        legacy: bool,
+        source: super::ImportSource,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -542,16 +549,16 @@ impl SapImportPage {
             warnings: None,
             gui_count: None,
             committing: false,
-            legacy,
+            show_legacy_sources: source == super::ImportSource::Backup,
             table,
             filter_input,
             _filter_subscription,
             _table_subscription,
         };
-        if legacy {
-            page.switch_source(super::ImportSource::Backup, window, cx);
-        } else {
+        if source == super::ImportSource::SapConfig {
             page.load_sap_connections(window, cx);
+        } else {
+            page.switch_source(source, window, cx);
         }
         page
     }
@@ -802,7 +809,7 @@ impl Render for SapImportPage {
             .px_5()
             .py_4()
             .gap_3()
-            .when(self.legacy, |this| {
+            .when(self.show_legacy_sources, |this| {
                 this.child(
                     h_flex()
                         .bg(cx.theme().secondary)
@@ -951,9 +958,17 @@ mod selection_tests {
         });
         let app = app_handle.expect("app created");
         cx.update(|window, cx| {
-            let main = app.read(cx).main_page.as_ref().unwrap().downgrade();
-            let page = cx.new(|cx| SapImportPage::new_legacy(main, app.downgrade(), window, cx));
-            app.update(cx, |app, cx| app.set_panel("Offline import", "import", page.clone().into(), cx));
+            app.update(cx, |app, cx| {
+                app.open_legacy_import(ImportSource::Bat, window, cx);
+            });
+            let page = app
+                .read(cx)
+                .active_panel
+                .clone()
+                .unwrap()
+                .downcast::<SapImportPage>()
+                .unwrap();
+            assert!(page.read(cx).source == ImportSource::Bat);
             let backup = page.read(cx).backup_panel.clone().expect("legacy import exists");
             for source in [ImportSource::Backup, ImportSource::Bat] {
                 page.update(cx, |page, cx| page.switch_source(source, window, cx));
@@ -994,7 +1009,15 @@ mod selection_tests {
         cx.update(|window, cx| {
             let main = app.read(cx).main_page.as_ref().unwrap().downgrade();
             // Seed the table without scanning the machine's SAP Logon files.
-            let page = cx.new(|cx| SapImportPage::new_legacy(main, app.downgrade(), window, cx));
+            let page = cx.new(|cx| {
+                SapImportPage::new_legacy(
+                    main,
+                    app.downgrade(),
+                    super::super::ImportSource::Backup,
+                    window,
+                    cx,
+                )
+            });
             let conn: SapConnection = serde_json::from_value(serde_json::json!({
                 "name": "Offline example", "uuid": "test-service", "server": "sap.example.invalid",
                 "connection_type": "direct", "system_id": "DEV", "system_number": "00", "client": "030",

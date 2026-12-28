@@ -295,7 +295,7 @@ fn open_wake_hotkey_dialog(
 }
 
 pub struct SettingsPage {
-    /// SAP Logon 路径输入
+    /// SAP GUI 安装路径输入
     sap_logon_path: Entity<InputState>,
     /// 路径输入变化订阅
     _subscription: Subscription,
@@ -679,7 +679,7 @@ impl Render for SettingsPage {
                                 this.save_setting(window, cx, |s| s.recent_days = v);
                             },
                         ),
-                        // SAP Logon 路径（堆叠行）
+                        // SAP GUI 安装路径（堆叠行）
                         v_flex()
                             .gap(px(6.))
                             .px(px(14.))
@@ -688,14 +688,14 @@ impl Render for SettingsPage {
                                 div()
                                     .text_size(px(TS_MD))
                                     .text_color(cx.theme().foreground)
-                                    .child(t("SAP Logon 路径")),
+                                    .child(t("SAP GUI 安装路径")),
                             )
                             .child(Input::new(&self.sap_logon_path).text_size(px(TS_MD)))
                             .child(
                                 div()
                                     .text_size(px(TS_BASE))
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(t("可填 SAP 安装目录（自动定位 saplogon/sapshcut）或 saplogon.exe 完整路径；留空则自动检测。登录与打开 SAP Logon 均以本设置优先。")),
+                                    .child(t("可填 SAP GUI 安装目录或 sapshcut.exe 完整路径。留空时自动检测，已有的 saplogon.exe 路径也可定位同目录的启动程序。")),
                             )
                             .into_any_element(),
                     ],

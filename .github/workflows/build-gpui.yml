@@ -25,24 +25,18 @@ jobs:
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
-        with:
-          workspaces: gpui-version
 
       # 测试门禁（健康度整改 Step C）：单测（含 UI 冒烟）不通过则中止出包
       - name: Run tests
-        working-directory: gpui-version
         run: cargo test --locked --workspace --release
 
       - name: Build x86
-        working-directory: gpui-version
         run: cargo build --locked --release --target i686-pc-windows-msvc -p sap-login-manager-gpui
 
       - name: Build x64
-        working-directory: gpui-version
         run: cargo build --locked --release -p sap-login-manager-gpui
 
       - name: Build x64 installer
-        working-directory: gpui-version
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -87,17 +81,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Installer compilation failed with exit code $LASTEXITCODE." }
 
       - name: Build ARM64 (native for Windows on ARM / Parallels on Apple Silicon)
-        working-directory: gpui-version
         run: cargo build --locked --release --target aarch64-pc-windows-msvc -p sap-login-manager-gpui
 
       - name: Collect artifacts
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          Copy-Item "gpui-version/target/i686-pc-windows-msvc/release/sap-login-manager-gpui.exe" "sap-login-manager-gpui-x86.exe"
-          Copy-Item "gpui-version/target/release/sap-login-manager-gpui.exe" "sap-login-manager-gpui-x64.exe"
-          Copy-Item "gpui-version/target/aarch64-pc-windows-msvc/release/sap-login-manager-gpui.exe" "sap-login-manager-gpui-arm64.exe"
-          Copy-Item 'gpui-version/target/installer/SAPLoginManager-*-x64-Setup.exe' .
+          Copy-Item "target/i686-pc-windows-msvc/release/sap-login-manager-gpui.exe" "sap-login-manager-gpui-x86.exe"
+          Copy-Item "target/release/sap-login-manager-gpui.exe" "sap-login-manager-gpui-x64.exe"
+          Copy-Item "target/aarch64-pc-windows-msvc/release/sap-login-manager-gpui.exe" "sap-login-manager-gpui-arm64.exe"
+          Copy-Item 'target/installer/SAPLoginManager-*-x64-Setup.exe' .
           Get-ChildItem *.exe | Select-Object Name, Length
 
       - name: Upload artifacts

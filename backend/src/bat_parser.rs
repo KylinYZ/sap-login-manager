@@ -829,36 +829,8 @@ pub fn resolve_from_landscape(d: &mut BatDraft, conns: &[SapConnection]) -> bool
 }
 
 /// 探测本机 sapshcut.exe 完整路径（找不到则返回裸命令名，依赖 PATH）
-///
-/// 探测顺序：常见安装路径 → App Paths 注册表（仅 Windows）。
 pub fn detect_sapshcut_path() -> String {
-    // 实测样例：C:\Program Files\SAP\FrontEnd\SapGui\sapshcut.exe
-    const CANDIDATES: &[&str] = &[
-        r"C:\Program Files\SAP\FrontEnd\SapGui\sapshcut.exe",
-        r"C:\Program Files\SAP\FrontEnd\SAPGUI\sapshcut.exe",
-        r"C:\Program Files (x86)\SAP\FrontEnd\SAPGUI\sapshcut.exe",
-        r"C:\Program Files (x86)\SAP\FrontEnd\SapGui\sapshcut.exe",
-    ];
-    for c in CANDIDATES {
-        if std::path::Path::new(c).exists() {
-            return c.to_string();
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use winreg::enums::*;
-        use winreg::RegKey;
-        if let Ok(key) = RegKey::predef(HKEY_LOCAL_MACHINE)
-            .open_subkey(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\sapshcut.exe")
-        {
-            if let Ok(path) = key.get_value::<String, _>("") {
-                if std::path::Path::new(&path).exists() {
-                    return path;
-                }
-            }
-        }
-    }
-    "sapshcut.exe".to_string()
+    crate::sap_automation::find_sapshcut().unwrap_or_else(|_| "sapshcut.exe".to_string())
 }
 
 /// 将 bat 内容编码为字节（Windows 下转 GBK/ANSI，避免 cmd 按本地代码页读取时中文乱码）。

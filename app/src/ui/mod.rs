@@ -870,20 +870,24 @@ impl SapApp {
         self.active_form().is_some_and(|form| form.read(cx).is_dirty())
     }
 
-    fn open_legacy_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_legacy_import(
+        &mut self,
+        source: ImportSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(main) = self.main_page.as_ref() else {
             return;
         };
         let main = main.downgrade();
         let app = cx.entity().downgrade();
-        let page = cx.new(|cx| sap_import::SapImportPage::new_legacy(main, app, window, cx));
-        self.open_panel(
-            t("个人备份与旧格式"),
-            "legacy-import",
-            page.into(),
-            window,
-            cx,
-        );
+        let page = cx.new(|cx| sap_import::SapImportPage::new_legacy(main, app, source, window, cx));
+        let title = if source == ImportSource::Bat {
+            t("导入 BAT 脚本")
+        } else {
+            t("个人备份与旧格式")
+        };
+        self.open_panel(title, "legacy-import", page.into(), window, cx);
     }
 
     fn set_mode(&mut self, mode: ViewMode, window: &mut Window, cx: &mut Context<Self>) {
@@ -940,6 +944,9 @@ impl SapApp {
                         .on_click(|_, window, cx| import_windows_shortcut(window, cx)),
                 );
                 let menu = menu
+                    .item(app_item(&app, t("导入 BAT 脚本"), |app, window, cx| {
+                        app.open_legacy_import(ImportSource::Bat, window, cx)
+                    }))
                     .separator()
                     .item(app_item(
                         &app,
@@ -980,7 +987,9 @@ impl SapApp {
                         .item(app_item(
                             &app,
                             t("个人备份与旧格式"),
-                            SapApp::open_legacy_import,
+                            |app, window, cx| {
+                                app.open_legacy_import(ImportSource::Backup, window, cx)
+                            },
                         ))
                         .item(app_item(&app, t("导出凭据"), |app, window, cx| {
                             app.open_export(&ExportCredentials, window, cx)

@@ -11,4 +11,4 @@ SAP 登录管理器 · Windows x64
 首次打开请按提示设置主密码。可从本机 SAP GUI 获取连接，或用「导入连接配置」读取 .sapconfig。
 examples\example.sapconfig 使用虚构地址，可用于预览。实际登录需要已安装 SAP GUI 并能访问目标系统。
 
-完整使用说明见 https://github.com/KylinYZ/sap-login-manager/blob/main/gpui-version/docs/USAGE.md
+完整使用说明见 https://github.com/KylinYZ/sap-login-manager/blob/main/docs/USAGE.md

@@ -67,11 +67,11 @@ if (-not $cargo) {
 Write-Host "Rust 工具链：$(& $cargo --version)" -ForegroundColor Cyan
 Write-Host "RUSTUP_HOME  = $env:RUSTUP_HOME"
 Write-Host "CARGO_HOME   = $env:CARGO_HOME"
-Write-Host "工作目录     = $PSScriptRoot\gpui-version"
+Write-Host "工作目录     = $PSScriptRoot"
 Write-Host ""
 
-# 切换到 gpui-version workspace
-Set-Location "$PSScriptRoot\gpui-version"
+# 切换到仓库根目录的 Cargo 工作区
+Set-Location -LiteralPath $PSScriptRoot
 
 # 构建参数
 $args = @($Action, '-p', 'sap-login-manager-gpui')

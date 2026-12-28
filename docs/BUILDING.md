@@ -8,7 +8,7 @@
 
 ## 检查、构建和测试
 
-在 gpui-version/ 目录执行，以下各行可单独运行。
+在仓库根目录执行，以下各行可单独运行。
 
 ```powershell
 cargo check --locked --workspace
@@ -28,7 +28,7 @@ x64 工具链默认将 EXE 输出到 target/release/sap-login-manager-gpui.exe�
 
 ## 编译 x64 安装包
 
-需要 Inno Setup 6 和简体中文语言文件 ChineseSimplified.isl。先用 x64 工具链构建 Release EXE，再在 gpui-version/ 目录运行以下命令。若工具或语言文件位于其他位置，修改开头的路径。
+需要 Inno Setup 6 和简体中文语言文件 ChineseSimplified.isl。先用 x64 工具链构建 Release EXE，再在仓库根目录运行以下命令。若工具或语言文件位于其他位置，修改开头的路径。
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -46,6 +46,14 @@ $output = Join-Path (Get-Location).Path 'target\installer'
 if ($LASTEXITCODE -ne 0) { throw "安装包编译失败，退出码 $LASTEXITCODE" }
 ```
 
-安装包输出到 target/installer/，随包附使用说明和连接配置示例。GitHub Actions 支持手动构建便携版和 x64 安装包。推送 v* 标签时，两种包都会加入 Release 草稿。 [工作流](../../.github/workflows/build-gpui.yml)
+安装包输出到 target/installer/，随包附使用说明和连接配置示例。GitHub Actions 支持手动构建便携版和 x64 安装包。推送 v* 标签时，两种包都会加入 Release 草稿。 [工作流](../.github/workflows/build-gpui.yml)
 
-界面使用 GPUI 和 gpui-kit。vendor/ 中的 gpui-pre-windows 与 rustix 是工作区使用的本地补丁。项目和第三方许可证随源码分发。 [gpui-kit](https://github.com/longbridge/gpui-component) · [项目许可证](../../LICENSE)
+界面使用 GPUI 和 gpui-kit。vendor/ 中的 gpui-pre-windows 与 rustix 是工作区使用的本地补丁。项目和第三方许可证随源码分发。 [gpui-kit](https://github.com/longbridge/gpui-component) · [项目许可证](../LICENSE)
+
+## Win7 测试版
+
+测试版位于 legacy/win7，使用独立的 Cargo 清单，复用主工作区的 SAP 启动模块。在仓库根目录执行以下命令可运行本机目标的单元测试。
+
+```powershell
+cargo test --locked --manifest-path legacy/win7/Cargo.toml
+```
