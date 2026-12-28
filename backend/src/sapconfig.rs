@@ -15,6 +15,9 @@ use std::{
 };
 use uuid::Uuid;
 
+#[cfg(windows)]
+use crate::https;
+
 const VERSION: u32 = 1;
 const MAX_BYTES: usize = 1024 * 1024;
 const MAX_CONNECTIONS: usize = 250;
@@ -23,6 +26,8 @@ const MAX_CONNECTIONS: usize = 250;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ConfigFile {
     format_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sap_gui_download_url: Option<String>,
     connections: Vec<Connection>,
 }
 
@@ -251,6 +256,14 @@ impl Connection {
         crate::commands::sap::landscape_target_summary(&self.draft())
     }
 
+    pub fn router_summary(&self) -> &str {
+        match self.saprouter.as_deref() {
+            Some(route) if safe_router(route) => route,
+            Some(_) => "***",
+            None => "—",
+        }
+    }
+
     fn draft(&self) -> Credential {
         Credential {
             config_id: Some(self.id.clone()),
@@ -352,6 +365,11 @@ fn from_credential(credential: &Credential) -> Connection {
 }
 
 impl ConfigFile {
+    #[cfg(windows)]
+    pub fn sap_gui_download_url(&self) -> Option<&str> {
+        self.sap_gui_download_url.as_deref()
+    }
+
     pub fn connections(&self) -> &[Connection] {
         &self.connections
     }
@@ -367,6 +385,10 @@ impl ConfigFile {
             return Err(invalid(format!(
                 "连接配置须包含 1–{MAX_CONNECTIONS} 条连接。"
             )));
+        }
+        #[cfg(windows)]
+        if let Some(url) = &self.sap_gui_download_url {
+            crate::sap_gui_download::Package::parse(url)?;
         }
         let mut ids = HashSet::new();
         for (index, connection) in self.connections.iter().enumerate() {
@@ -431,6 +453,22 @@ pub fn read(path: &Path) -> CmdResult<ConfigFile> {
     ConfigFile::decode(&bytes)
 }
 
+#[cfg(windows)]
+pub fn normalize_url(input: &str) -> CmdResult<String> {
+    Ok(parse_subscription_url(input)?.into())
+}
+
+#[cfg(windows)]
+fn parse_subscription_url(input: &str) -> CmdResult<url::Url> {
+    https::parse_url(input)
+        .ok_or_else(|| invalid("请输入完整的 HTTPS 连接清单地址。地址中不能包含账号、密码或锚点。"))
+}
+
+#[cfg(windows)]
+pub fn fetch(url: &str) -> CmdResult<ConfigFile> {
+    ConfigFile::decode(&https::download(&parse_subscription_url(url)?, MAX_BYTES)?)
+}
+
 pub fn export_data(store: &Mutex<StoreData>, ids: &[String]) -> CmdResult<ConfigFile> {
     let store = store.lock().map_err(|_| invalid("本地连接库暂不可用。"))?;
     let mut connections = Vec::with_capacity(ids.len());
@@ -448,6 +486,7 @@ pub fn export_data(store: &Mutex<StoreData>, ids: &[String]) -> CmdResult<Config
     }
     let bundle = ConfigFile {
         format_version: VERSION,
+        sap_gui_download_url: None,
         connections,
     };
     bundle.validate()?;
@@ -486,7 +525,7 @@ pub fn write_new(path: &Path, bundle: &ConfigFile) -> CmdResult<()> {
 }
 
 #[cfg(windows)]
-fn publish_new(source: &Path, dest: &Path) -> std::io::Result<()> {
+pub(crate) fn publish_new(source: &Path, dest: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
 
@@ -513,9 +552,26 @@ pub enum Status {
         local_id: String,
         previous_name: String,
     },
+    RouteUpdate {
+        local_id: String,
+        previous: Box<Connection>,
+    },
     Conflict {
         previous_target: String,
     },
+}
+
+impl Status {
+    pub fn can_apply(&self) -> bool {
+        matches!(
+            self,
+            Self::New | Self::Update { .. } | Self::RouteUpdate { .. }
+        )
+    }
+
+    pub fn has_pending_update(&self) -> bool {
+        !matches!(self, Self::Identical)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -580,13 +636,91 @@ pub fn preview(
     file: &ConfigFile,
     installations: &HashMap<String, String>,
 ) -> CmdResult<Vec<PreviewRow>> {
+    preview_inner(store, file, installations, None)
+}
+
+pub fn preview_subscription(
+    store: &Mutex<StoreData>,
+    file: &ConfigFile,
+    url: &str,
+) -> CmdResult<Vec<PreviewRow>> {
+    preview_inner(store, file, &HashMap::new(), Some(url))
+}
+
+fn verify_subscription(store: &StoreData, url: Option<&str>) -> CmdResult<()> {
+    if url.is_some_and(|url| store.settings.connection_config_url.as_deref() != Some(url)) {
+        return Err(invalid("订阅地址已变化。请重新检查连接更新。"));
+    }
+    Ok(())
+}
+
+fn classify_subscription(connection: &Connection, saved: &[Credential]) -> Status {
+    let status = classify(connection, saved);
+    let mut matches = saved
+        .iter()
+        .filter(|entry| portable_id(entry).eq_ignore_ascii_case(&connection.id));
+    let Some(current) = matches.next() else {
+        return status;
+    };
+    if matches.next().is_some() {
+        return status;
+    }
+    let previous = from_credential(current);
+    // A different SID or SNC identity/policy needs a separate connection review.
+    if !current
+        .system_id
+        .eq_ignore_ascii_case(&connection.system_id)
+        || previous.snc != connection.snc
+    {
+        return status;
+    }
+    if !matches!(status, Status::Conflict { .. })
+        && !connection
+            .client
+            .as_ref()
+            .is_some_and(|client| client != &current.client)
+    {
+        // A subscription manages connection parameters; local names are personal.
+        return Status::Identical;
+    }
+    // Do not turn a managed update into a duplicate of another saved connection.
+    let mut target = connection.draft();
+    if connection.client.is_none() {
+        target.client.clone_from(&current.client);
+    }
+    if saved.iter().any(|entry| {
+        entry.id != current.id
+            && same_target(entry, &target)
+            && (entry.client.is_empty() || entry.client == target.client)
+    }) {
+        return Status::Conflict {
+            previous_target: previous.target_summary(),
+        };
+    }
+    Status::RouteUpdate {
+        local_id: current.id.clone(),
+        previous: Box::new(previous),
+    }
+}
+
+fn preview_inner(
+    store: &Mutex<StoreData>,
+    file: &ConfigFile,
+    installations: &HashMap<String, String>,
+    subscription_url: Option<&str>,
+) -> CmdResult<Vec<PreviewRow>> {
     let store = store.lock().map_err(|_| invalid("本地连接库暂不可用。"))?;
+    verify_subscription(&store, subscription_url)?;
     let mut pending: Vec<Credential> = Vec::new();
     Ok(file
         .connections
         .iter()
         .map(|connection| {
-            let mut status = classify(connection, &store.credentials);
+            let mut status = if subscription_url.is_some() {
+                classify_subscription(connection, &store.credentials)
+            } else {
+                classify(connection, &store.credentials)
+            };
             if status == Status::New && connection.client.is_some() {
                 let draft = connection.draft();
                 if pending
@@ -617,23 +751,49 @@ pub struct ImportOutcome {
 }
 
 pub fn apply(store: &Mutex<StoreData>, selected: &[PreviewRow]) -> CmdResult<ImportOutcome> {
+    apply_inner(store, selected, None)
+}
+
+pub fn apply_subscription(
+    store: &Mutex<StoreData>,
+    selected: &[PreviewRow],
+    url: &str,
+) -> CmdResult<ImportOutcome> {
+    apply_inner(store, selected, Some(url))
+}
+
+fn apply_inner(
+    store: &Mutex<StoreData>,
+    selected: &[PreviewRow],
+    subscription_url: Option<&str>,
+) -> CmdResult<ImportOutcome> {
     if selected.is_empty() {
         return Err(invalid("请选择要导入的连接。"));
     }
     let mut guard = store.lock().map_err(|_| invalid("本地连接库暂不可用。"))?;
+    verify_subscription(&guard, subscription_url)?;
     let mut working = guard.clone();
-    let result = stage(&mut working, selected)?;
+    let result = stage(&mut working, selected, subscription_url.is_some())?;
     storage::save_store(&working)?;
     *guard = working;
     Ok(result)
 }
 
-fn stage(working: &mut StoreData, selected: &[PreviewRow]) -> CmdResult<ImportOutcome> {
+fn stage(
+    working: &mut StoreData,
+    selected: &[PreviewRow],
+    subscription: bool,
+) -> CmdResult<ImportOutcome> {
     let mut result = ImportOutcome::default();
     for (index, row) in selected.iter().enumerate() {
         row.connection.validate(index + 1)?;
-        if classify(&row.connection, &working.credentials) != row.status {
-            return Err(invalid("本地连接已变化。请重新打开文件核对后再导入。"));
+        let current = if subscription {
+            classify_subscription(&row.connection, &working.credentials)
+        } else {
+            classify(&row.connection, &working.credentials)
+        };
+        if current != row.status {
+            return Err(invalid("本地连接已变化。请重新加载预览后再试。"));
         }
         match &row.status {
             Status::New => {
@@ -671,6 +831,27 @@ fn stage(working: &mut StoreData, selected: &[PreviewRow]) -> CmdResult<ImportOu
                 saved.updated_at = Utc::now();
                 result.updated += 1;
             }
+            Status::RouteUpdate { local_id, .. } => {
+                let saved = working
+                    .credentials
+                    .iter_mut()
+                    .find(|entry| entry.id == *local_id)
+                    .ok_or_else(|| invalid("本地连接已不存在。请重新检查连接更新。"))?;
+                let draft = row.connection.draft();
+                saved.config_id = draft.config_id;
+                saved.connection_type = draft.connection_type;
+                saved.app_server = draft.app_server;
+                saved.system_number = draft.system_number;
+                saved.message_server = draft.message_server;
+                saved.message_server_port = draft.message_server_port;
+                saved.logon_group = draft.logon_group;
+                saved.saprouter = draft.saprouter;
+                if row.connection.client.is_some() {
+                    saved.client = draft.client;
+                }
+                saved.updated_at = Utc::now();
+                result.updated += 1;
+            }
             Status::Identical | Status::Conflict { .. } => {
                 return Err(invalid("当前选择含有已保存或目标冲突的连接。"))
             }
@@ -695,6 +876,19 @@ mod tests {
         }"#,
         )
         .unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn subscription_can_supply_a_gui_package_address() {
+        let mut json = serde_json::to_value(example()).unwrap();
+        assert!(!json.as_object().unwrap().contains_key("sapGuiDownloadUrl"));
+        let url = "https://sap.example.invalid/downloads/SAP-GUI.zip";
+        json["sapGuiDownloadUrl"] = url.into();
+        let file = ConfigFile::decode(&serde_json::to_vec(&json).unwrap()).unwrap();
+        assert_eq!(file.sap_gui_download_url(), Some(url));
+        json["sapGuiDownloadUrl"] = "http://sap.example.invalid/SAP-GUI.zip".into();
+        assert!(ConfigFile::decode(&serde_json::to_vec(&json).unwrap()).is_err());
     }
 
     #[test]
@@ -747,7 +941,7 @@ mod tests {
         let store = Mutex::new(storage::create_empty_store());
         let rows = preview(&store, &file, &HashMap::new()).unwrap();
         let mut data = store.into_inner().unwrap();
-        assert_eq!(stage(&mut data, &rows).unwrap().added, 1);
+        assert_eq!(stage(&mut data, &rows, false).unwrap().added, 1);
         data.credentials[0].username = "local-account".into();
         data.credentials[0].encrypted_password = "synthetic-ciphertext".into();
         assert_eq!(
@@ -762,7 +956,7 @@ mod tests {
             status,
             gui_path: None,
         };
-        assert_eq!(stage(&mut data, &[update]).unwrap().updated, 1);
+        assert_eq!(stage(&mut data, &[update], false).unwrap().updated, 1);
         file.connections[0].app_server = Some("another.example.invalid".into());
         assert!(matches!(
             classify(&file.connections[0], &data.credentials),
@@ -783,10 +977,84 @@ mod tests {
         let store = Mutex::new(storage::create_empty_store());
         let mut rows = preview(&store, &file, &HashMap::new()).unwrap();
         let mut data = store.into_inner().unwrap();
-        assert!(stage(&mut data, &rows).is_err());
+        assert!(stage(&mut data, &rows, false).is_err());
         assert!(data.credentials.is_empty());
         rows[0].connection.client = Some("000".into());
-        assert_eq!(stage(&mut data, &rows).unwrap().added, 1);
+        assert_eq!(stage(&mut data, &rows, false).unwrap().added, 1);
         assert_eq!(data.credentials[0].client, "000");
+    }
+
+    #[test]
+    fn subscription_updates_route_and_client_without_losing_local_details() {
+        let url = "https://sap.example.invalid/fur/connections.sapconfig";
+        let mut file = example();
+        let mut saved = file.connections[0].draft();
+        saved.id = "local-id".into();
+        saved.display_name = Some("Personal alias".into());
+        saved.username = "local-account".into();
+        saved.is_favorite = true;
+        saved.sap_gui_path = Some("D:/SAP/sapshcut.exe".into());
+        let mut data = storage::create_empty_store();
+        data.settings.connection_config_url = Some(url.into());
+        data.credentials.push(saved);
+        let first = &mut file.connections[0];
+        first.name = "New shared name".into();
+        first.app_server = Some("erp-new.example.invalid".into());
+        first.system_number = Some("01".into());
+        first.client = Some("000".into());
+        first.saprouter = Some("/H/router.example.invalid".into());
+        let mut next = first.clone();
+        next.id = "example-02".into();
+        next.app_server = Some("erp-other.example.invalid".into());
+        file.connections.push(next);
+
+        let store = Mutex::new(data);
+        let rows = preview_subscription(&store, &file, url).unwrap();
+        assert!(matches!(rows[0].status, Status::RouteUpdate { .. }));
+        assert_eq!(rows[1].status, Status::New);
+        assert!(preview_subscription(&store, &file, "https://sap.example.invalid/other").is_err());
+        {
+            let mut data = store.lock().unwrap();
+            let mut stale = data.clone();
+            stale.credentials[0].app_server = "changed-locally.example.invalid".into();
+            assert!(stage(&mut stale, &rows[..1], true).is_err());
+            assert_eq!(stage(&mut data, &rows[..1], true).unwrap().updated, 1);
+            let saved = &data.credentials[0];
+            assert_eq!(saved.id, "local-id");
+            assert_eq!(saved.display_name.as_deref(), Some("Personal alias"));
+            assert_eq!(saved.username, "local-account");
+            assert_eq!(saved.sap_gui_path.as_deref(), Some("D:/SAP/sapshcut.exe"));
+            assert!(saved.is_favorite);
+            assert_eq!(saved.app_server, "erp-new.example.invalid");
+            assert_eq!(saved.system_number, "01");
+            assert_eq!(saved.client, "000");
+            assert_eq!(saved.saprouter, "/H/router.example.invalid");
+        }
+        let rows = preview_subscription(&store, &file, url).unwrap();
+        assert_eq!(rows[0].status, Status::Identical);
+        assert_eq!(rows[1].status, Status::New);
+    }
+
+    #[test]
+    fn subscription_refuses_to_change_sid_or_duplicate_a_local_target() {
+        let file = example();
+        let first = &file.connections[0];
+        let mut saved = first.draft();
+        saved.id = "local-01".into();
+        let mut changed = first.clone();
+        changed.system_id = "PRD".into();
+        assert!(matches!(
+            classify_subscription(&changed, &[saved.clone()]),
+            Status::Conflict { .. }
+        ));
+        changed.system_id.clone_from(&first.system_id);
+        changed.app_server = Some("duplicate.example.invalid".into());
+        let mut other = changed.draft();
+        other.id = "local-02".into();
+        other.config_id = Some("other".into());
+        assert!(matches!(
+            classify_subscription(&changed, &[saved, other]),
+            Status::Conflict { .. }
+        ));
     }
 }

@@ -297,6 +297,14 @@ fn open_wake_hotkey_dialog(
 pub struct SettingsPage {
     /// SAP GUI 安装路径输入
     sap_logon_path: Entity<InputState>,
+    #[cfg(windows)]
+    connection_config_url: Entity<InputState>,
+    #[cfg(windows)]
+    saved_connection_config_url: String,
+    #[cfg(windows)]
+    sap_gui_download_url: Entity<InputState>,
+    #[cfg(windows)]
+    saved_sap_gui_download_url: String,
     /// 路径输入变化订阅
     _subscription: Subscription,
     /// 整页滚动 handle（滚动条 overlay 读取位置用）
@@ -313,11 +321,25 @@ impl SettingsPage {
 
         let sap_logon_path = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(t("SAP 安装目录或 saplogon.exe 完整路径，留空自动检测"))
+                .placeholder(t("SAP 安装目录或 sapshcut.exe 完整路径，留空自动检测"))
         });
         if !path.is_empty() {
             sap_logon_path.update(cx, |s, cx| s.set_value(path, window, cx));
         }
+        #[cfg(windows)]
+        let connection_config_url = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(settings_snapshot.connection_config_url.clone().unwrap_or_default())
+                .placeholder("https://sap.example.com/fur/connections.sapconfig")
+        });
+        #[cfg(windows)]
+        let saved_sap_gui_download_url = settings_snapshot.sap_gui_download_url.clone().unwrap_or_default();
+        #[cfg(windows)]
+        let sap_gui_download_url = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_sap_gui_download_url.clone())
+                .placeholder("https://sap.example.invalid/downloads/SAP-GUI.exe")
+        });
 
         // 路径输入变化即时保存（只响应 Change——焦点/回车等其它 InputEvent
         // 也会触发订阅回调，此前每敲一键写盘多次）
@@ -328,18 +350,184 @@ impl SettingsPage {
                 if !matches!(event, InputEvent::Change) {
                     return;
                 }
-                let path = this.sap_logon_path.read(cx).value().to_string();
-                this.save_setting(window, cx, |s| {
-                    s.sap_logon_path = if path.is_empty() { None } else { Some(path) }
-                });
+                this.save_sap_gui_path(window, cx);
             },
         );
 
         Self {
             sap_logon_path,
+            #[cfg(windows)]
+            connection_config_url,
+            #[cfg(windows)]
+            saved_connection_config_url: settings_snapshot.connection_config_url.clone().unwrap_or_default(),
+            #[cfg(windows)]
+            sap_gui_download_url,
+            #[cfg(windows)]
+            saved_sap_gui_download_url,
             _subscription: subscription,
             scroll: ScrollHandle::new(),
             settings_snapshot,
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn has_unsaved_urls(&self, cx: &App) -> bool {
+        self.connection_config_url.read(cx).value().trim() != self.saved_connection_config_url
+            || self.sap_gui_download_url.read(cx).value().trim() != self.saved_sap_gui_download_url
+    }
+
+    #[cfg(windows)]
+    fn save_sap_gui_download_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self.sap_gui_download_url.read(cx).value();
+        let result = if input.trim().is_empty() {
+            Ok(None)
+        } else {
+            sap_backend::sap_gui_download::Package::parse(&input)
+                .map(|package| Some(package.url().to_owned()))
+        };
+        let result = result.and_then(|url| {
+            settings_cmd::update_settings(&AppState::global(cx).store, |settings| {
+                settings.sap_gui_download_url = url.clone();
+            })?;
+            Ok(url)
+        });
+        match result {
+            Ok(url) => {
+                self.saved_sap_gui_download_url = url.unwrap_or_default();
+                self.sap_gui_download_url.update(cx, |input, cx| {
+                    input.set_value(self.saved_sap_gui_download_url.clone(), window, cx);
+                });
+                window.push_notification(t("安装包下载地址已保存。"), cx);
+                cx.notify();
+            }
+            Err(error) => super::show_operation_error(window, cx, t("无法保存安装包下载地址"),
+                error.to_string(), t("请核对填写的地址和本地存储权限后重试。")),
+        }
+    }
+
+    #[cfg(windows)]
+    fn check_sap_gui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sap_gui_download_url.read(cx).value().trim() != self.saved_sap_gui_download_url {
+            super::show_operation_error(window, cx, t("安装包下载地址尚未保存"),
+                t("本机下载地址有未保存的修改。" ).to_owned(), t("请保存后重新检测。"));
+            return;
+        }
+        let custom_path = self.settings(cx).sap_logon_path;
+        cx.spawn_in(window, async move |this, window| {
+            let installed = window.background_executor().spawn(async move {
+                use sap_backend::sap_automation;
+                sap_automation::resolve_custom_path(custom_path.as_deref(), "sapshcut.exe")
+                    .is_some_and(|path| sap_automation::validate_gui_launcher(&path).is_ok())
+                    || sap_automation::detected_gui_launcher().is_some()
+            }).await;
+            let _ = this.update_in(window, |_, window, cx| {
+                if installed {
+                    window.push_notification(t("已检测到 SAP GUI。"), cx);
+                } else {
+                    super::sap_gui_download::show_missing(window, cx);
+                }
+            });
+        }).detach();
+    }
+
+    #[cfg(windows)]
+    fn save_connection_config_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self.connection_config_url.read(cx).value();
+        let result = if input.trim().is_empty() {
+            Ok(None)
+        } else {
+            sap_backend::sapconfig::normalize_url(input.as_str()).map(Some)
+        };
+        let result = result.and_then(|url| {
+            let store = &AppState::global(cx).store;
+            settings_cmd::update_settings(store, |s| s.connection_config_url = url.clone())?;
+            Ok(url)
+        });
+        match result {
+            Ok(url) => {
+                self.saved_connection_config_url = url.unwrap_or_default();
+                self.connection_config_url.update(cx, |input, cx| {
+                    input.set_value(self.saved_connection_config_url.clone(), window, cx);
+                });
+                window.push_notification(t("连接清单地址已保存。"), cx);
+                if let Some(app) = AppState::global(cx).weak_app.clone().and_then(|app| app.upgrade()) {
+                    app.update(cx, |app, cx| app.connection_subscription_changed(window, cx));
+                }
+                cx.notify();
+            }
+            Err(error) => super::show_operation_error(
+                window, cx, t("无法保存连接清单地址"), error.to_string(),
+                t("请核对填写的地址和本地存储权限后重试。"),
+            ),
+        }
+    }
+
+    fn browse_sap_gui_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_parent(window)
+            .set_title(t("请从 SAP GUI 安装目录选择 sapshcut.exe。"))
+            .add_filter("SAP GUI (sapshcut.exe)", &["exe"])
+            .pick_file()
+        else {
+            return;
+        };
+        self.apply_sap_gui_path(&path, window, cx);
+    }
+
+    #[cfg(windows)]
+    fn sap_gui_download_controls(&self, cx: &Context<Self>) -> AnyElement {
+        v_flex()
+            .gap_2()
+            .pt_2()
+            .child(div().text_size(px(TS_MD)).child(t("SAP GUI 安装包下载地址")))
+            .child(Input::new(&self.sap_gui_download_url).text_size(px(TS_MD)))
+            .child(div().text_size(px(TS_BASE)).text_color(cx.theme().muted_foreground)
+                .child(t("填写安装包的 HTTPS 直达地址。留空并保存后使用事业部清单提供的地址。")))
+            .child(h_flex().gap_2().flex_wrap().justify_end()
+                .child(Button::new("set-save-sap-gui-download").outline().label(t("保存下载地址"))
+                    .on_click(cx.listener(|page, _, window, cx| page.save_sap_gui_download_url(window, cx))))
+                .child(Button::new("set-check-sap-gui").outline().label(t("检测 SAP GUI"))
+                    .on_click(cx.listener(|page, _, window, cx| page.check_sap_gui(window, cx)))))
+            .into_any_element()
+    }
+
+    fn apply_sap_gui_path(
+        &mut self,
+        path: &std::path::Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = path.to_string_lossy();
+        let Ok(path) = sap_backend::sap_automation::validate_gui_launcher(&path) else {
+            super::show_operation_error(
+                window,
+                cx,
+                t("SAP GUI 安装不可用"),
+                t("所选目录应包含 sapshcut.exe 和 sapgui.exe。").to_string(),
+                t("请从 SAP GUI 安装目录选择 sapshcut.exe。"),
+            );
+            return;
+        };
+        self.sap_logon_path.update(cx, |input, cx| {
+            input.set_value(path.to_string_lossy().into_owned(), window, cx);
+        });
+        // set_value 不触发 Change，浏览选择和手工编辑共用保存入口。
+        self.save_sap_gui_path(window, cx);
+    }
+
+    fn save_sap_gui_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let path = self.sap_logon_path.read(cx).value().to_string();
+        let path = (!path.is_empty()).then_some(path);
+        let store = &AppState::global(cx).store;
+        match settings_cmd::update_settings(store, |settings| settings.sap_logon_path = path) {
+            Ok(()) => cx.notify(),
+            Err(e) => super::show_operation_error(
+                window,
+                cx,
+                t("SAP GUI 路径保存失败"),
+                e.to_string(),
+                t("请检查填写内容和本地存储权限后重试。"),
+            ),
         }
     }
 
@@ -690,18 +878,59 @@ impl Render for SettingsPage {
                                     .text_color(cx.theme().foreground)
                                     .child(t("SAP GUI 安装路径")),
                             )
-                            .child(Input::new(&self.sap_logon_path).text_size(px(TS_MD)))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().min_w_0().flex_1().child(
+                                        Input::new(&self.sap_logon_path).text_size(px(TS_MD)),
+                                    ))
+                                    .child(
+                                        Button::new("set-browse-sap-gui")
+                                            .flex_shrink_0()
+                                            .outline()
+                                            .label(t("浏览…"))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.browse_sap_gui_path(window, cx);
+                                            })),
+                                    ),
+                            )
                             .child(
                                 div()
                                     .text_size(px(TS_BASE))
                                     .text_color(cx.theme().muted_foreground)
                                     .child(t("可填 SAP GUI 安装目录或 sapshcut.exe 完整路径。留空时自动检测，已有的 saplogon.exe 路径也可定位同目录的启动程序。")),
                             )
+                            .children({
+                                #[cfg(windows)]
+                                let controls = Some(self.sap_gui_download_controls(cx));
+                                #[cfg(not(windows))]
+                                let controls = None::<AnyElement>;
+                                controls
+                            })
                             .into_any_element(),
                     ],
                     cx,
                 ),
             )
+            .children({
+                #[cfg(windows)]
+                let section = Some(
+                card(vec![v_flex().gap_2().px(px(14.)).py(px(11.))
+                    .child(div().text_size(px(TS_MD)).child(t("连接更新")))
+                    .child(div().text_size(px(TS_BASE)).child(t("事业部连接清单地址")))
+                    .child(Input::new(&self.connection_config_url).text_size(px(TS_MD)))
+                    .child(div().text_size(px(TS_BASE)).text_color(cx.theme().muted_foreground)
+                        .child(t("保存后自动检查。留空并保存可关闭订阅。")))
+                    .child(h_flex().justify_end().child(Button::new("save-connection-config-url")
+                        .outline().label(t("保存"))
+                        .on_click(cx.listener(|page, _, window, cx| page.save_connection_config_url(window, cx)))))
+                    .into_any_element()], cx),
+                );
+                #[cfg(not(windows))]
+                let section = None::<AnyElement>;
+                section
+            })
             // === 列表 ===
             .child(group_title(IconName::List, t("列表"), cx))
             .child(
@@ -974,6 +1203,60 @@ mod tests {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             div()
         }
+    }
+
+    #[test]
+    fn sap_gui_selection_validates_before_saving() {
+        use super::{AppState, SettingsPage};
+        use std::{env, fs, path::Path};
+
+        let mut cx = TestAppContext::build(TestDispatcher::new(0), None);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            AppState::init(cx);
+        });
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|_| EmptyView);
+            Root::new(view, window, cx)
+        });
+        cx.update(|window, cx| {
+            let page = cx.new(|cx| SettingsPage::new(window, cx));
+            let input = page.read(cx).sap_logon_path.clone();
+            let previous = "D:/SAP/FrontEnd/SAPGUI/sapshcut.exe";
+            let saved_before = page.read(cx).settings(cx).sap_logon_path;
+            input.update(cx, |input, cx| input.set_value(previous, window, cx));
+            page.update(cx, |page, cx| {
+                page.apply_sap_gui_path(Path::new("saplogon.exe"), window, cx);
+            });
+            assert!(window.has_active_dialog(cx));
+            assert_eq!(input.read(cx).value().as_str(), previous);
+            assert_eq!(page.read(cx).settings(cx).sap_logon_path, saved_before);
+            window.close_dialog(cx);
+            assert!(!window.has_active_dialog(cx));
+
+            let fixture = env::current_exe()
+                .unwrap()
+                .with_file_name(format!("sap-gui-fixture-{}", std::process::id()));
+            fs::create_dir(&fixture).unwrap();
+            let shortcut = fixture.join("sapshcut.exe");
+            let gui = fixture.join("sapgui.exe");
+            fs::write(&shortcut, []).unwrap();
+            fs::write(&gui, []).unwrap();
+            page.update(cx, |page, cx| page.apply_sap_gui_path(&shortcut, window, cx));
+            fs::remove_file(gui).unwrap();
+            fs::remove_file(&shortcut).unwrap();
+            fs::remove_dir(fixture).unwrap();
+
+            assert!(!window.has_active_dialog(cx));
+            assert_eq!(input.read(cx).value().as_str(), shortcut.to_str().unwrap());
+            let saved = sap_backend::storage::init_store().unwrap();
+            assert_eq!(saved.settings.sap_logon_path.as_deref(), shortcut.to_str());
+            let reopened = cx.new(|cx| SettingsPage::new(window, cx));
+            assert_eq!(
+                reopened.read(cx).sap_logon_path.read(cx).value().as_str(),
+                shortcut.to_str().unwrap(),
+            );
+        });
     }
 
     #[cfg(debug_assertions)]

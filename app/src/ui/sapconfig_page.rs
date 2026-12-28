@@ -1,6 +1,6 @@
 //! Preview portable SAP connection definitions before saving them locally.
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -67,8 +67,9 @@ pub(super) fn pick_and_open(window: &mut Window, cx: &mut App) {
                                 return;
                             };
                             let weak = cx.entity().downgrade();
+                            let source = ConfigSource::File(file_name(&path).to_owned());
                             let page = cx.new(|cx| {
-                                SapConfigImportPage::new(path, rows, main, weak, window, cx)
+                                SapConfigImportPage::new(source, rows, main, weak, window, cx)
                             });
                             app.open_panel(
                                 t("连接配置导入预览"),
@@ -154,13 +155,14 @@ struct ImportRow {
 
 impl ImportRow {
     fn can_select(&self) -> bool {
-        matches!(self.entry.status, Status::New | Status::Update { .. })
+        self.entry.status.can_apply()
     }
 
     fn status_label(&self) -> &'static str {
         match self.entry.status {
             Status::New => t("可新增"),
             Status::Update { .. } => t("可更新名称"),
+            Status::RouteUpdate { .. } => t("目标有变更"),
             Status::Identical => t("已存在"),
             Status::Conflict { .. } => t("目标冲突"),
         }
@@ -169,6 +171,10 @@ impl ImportRow {
     fn note(&self) -> Option<String> {
         match &self.entry.status {
             Status::Update { previous_name, .. } => Some(tf("本机名称 {name}", &[previous_name])),
+            Status::RouteUpdate { previous, .. } => Some(tf(
+                "本机目标 {target}",
+                &[&Self::route_summary(previous, None)],
+            )),
             Status::Conflict { previous_target } => {
                 Some(tf("本机目标 {target}", &[previous_target]))
             }
@@ -181,11 +187,30 @@ impl ImportRow {
                 .map(|version| tf("SAP GUI {version} 待在本机指定", &[version])),
         }
     }
+
+    fn route_summary(connection: &sapconfig::Connection, previous_client: Option<&str>) -> String {
+        let client = connection
+            .client
+            .as_deref()
+            .or(previous_client)
+            .unwrap_or("—");
+        format!(
+            "{} · {} · SAProuter {}",
+            connection.target_summary(),
+            tf("集团 {client}", &[client]),
+            connection.router_summary()
+        )
+    }
+}
+
+pub(super) enum ConfigSource {
+    File(String),
+    Subscription(String),
 }
 
 pub(super) struct SapConfigImportPage {
     rows: Vec<ImportRow>,
-    file_name: String,
+    source: ConfigSource,
     main: WeakEntity<MainPage>,
     app: WeakEntity<SapApp>,
     scroll: ScrollHandle,
@@ -193,8 +218,8 @@ pub(super) struct SapConfigImportPage {
 }
 
 impl SapConfigImportPage {
-    fn new(
-        path: PathBuf,
+    pub(super) fn new(
+        source: ConfigSource,
         preview: Vec<PreviewRow>,
         main: WeakEntity<MainPage>,
         app: WeakEntity<SapApp>,
@@ -216,7 +241,7 @@ impl SapConfigImportPage {
             .collect();
         Self {
             rows,
-            file_name: file_name(&path).to_owned(),
+            source,
             main,
             app,
             scroll: ScrollHandle::new(),
@@ -264,10 +289,21 @@ impl SapConfigImportPage {
         self.committing = true;
         cx.notify();
         let store = AppState::global(cx).store.clone();
+        let subscription = match &self.source {
+            ConfigSource::File(_) => None,
+            ConfigSource::Subscription(url) => Some(url.clone()),
+        };
+        let is_subscription = subscription.is_some();
         cx.spawn_in(window, async move |this, window| {
             let result = window
                 .background_executor()
-                .spawn(async move { sapconfig::apply(&store, &selected) })
+                .spawn(async move {
+                    if let Some(url) = subscription {
+                        sapconfig::apply_subscription(&store, &selected, &url)
+                    } else {
+                        sapconfig::apply(&store, &selected)
+                    }
+                })
                 .await;
             let _ = this.update_in(window, |page, window, cx| {
                 page.committing = false;
@@ -278,11 +314,21 @@ impl SapConfigImportPage {
                             main.update(cx, |main, cx| main.refresh(cx));
                         }
                         if let Some(app) = page.app.upgrade() {
-                            app.update(cx, |app, cx| app.close_panel_impl(cx));
+                            app.update(cx, |app, cx| {
+                                #[cfg(windows)]
+                                if is_subscription {
+                                    app.refresh_connection_update(cx);
+                                }
+                                app.close_panel_impl(cx);
+                            });
                         }
                         window.push_notification(
                             tf(
-                                "已新增 {added} 条连接，已更新 {updated} 个名称",
+                                if is_subscription {
+                                    "已新增 {added} 条连接，已更新 {updated} 条连接"
+                                } else {
+                                    "已新增 {added} 条连接，已更新 {updated} 个名称"
+                                },
                                 &[&outcome.added.to_string(), &outcome.updated.to_string()],
                             ),
                             cx,
@@ -293,7 +339,11 @@ impl SapConfigImportPage {
                         cx,
                         t("连接配置导入失败"),
                         error.to_string(),
-                        t("请检查提示后重试。已勾选的连接和集团输入仍保留。"),
+                        if is_subscription {
+                            t("请按提示处理，或返回后重新检查连接更新。")
+                        } else {
+                            t("请检查提示后重试。已勾选的连接和集团输入仍保留。")
+                        },
                     ),
                 }
             });
@@ -307,6 +357,7 @@ impl Render for SapConfigImportPage {
         let selected = self.rows.iter().filter(|row| row.selected).count();
         let available = self.rows.iter().filter(|row| row.can_select()).count();
         let committing = self.committing;
+        let subscription = matches!(self.source, ConfigSource::Subscription(_));
         let app = self.app.clone();
         let border = cx.theme().border;
         let subdued = cx.theme().muted_foreground;
@@ -349,23 +400,23 @@ impl Render for SapConfigImportPage {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(connection.name.clone()),
                             )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(12.))
-                                    .text_color(subdued)
-                                    .child(format!(
-                                        "{}  ·  {}",
-                                        connection.system_id,
-                                        connection.target_summary()
-                                    )),
-                            )
+                            .child(div().text_size(px(12.)).text_color(subdued).child(format!(
+                                "{}  ·  {}",
+                                connection.system_id,
+                                if let Status::RouteUpdate { previous, .. } = &row.entry.status {
+                                    tf(
+                                        "清单目标 {target}",
+                                        &[&ImportRow::route_summary(
+                                            connection,
+                                            previous.client.as_deref(),
+                                        )],
+                                    )
+                                } else {
+                                    connection.target_summary()
+                                }
+                            )))
                             .children(row.note().map(|note| {
-                                div()
-                                    .truncate()
-                                    .text_size(px(12.))
-                                    .text_color(subdued)
-                                    .child(note)
+                                div().text_size(px(12.)).text_color(subdued).child(note)
                             })),
                     )
                     .child(
@@ -410,15 +461,22 @@ impl Render for SapConfigImportPage {
                 v_flex()
                     .flex_none()
                     .gap_1()
+                    .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(
+                        match &self.source {
+                            ConfigSource::File(name) => name.clone(),
+                            ConfigSource::Subscription(_) => t("订阅的连接清单").to_owned(),
+                        },
+                    ))
                     .child(
                         div()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(self.file_name.clone()),
-                    )
-                    .child(div().text_size(px(12.)).text_color(subdued).child(t(
-                        "请核对连接和集团。名称更新仅改显示名称，目标冲突项会跳过。",
-                    ))),
+                            .text_size(px(12.))
+                            .text_color(subdued)
+                            .child(if subscription {
+                                t("请核对新旧目标，再勾选要应用的变更。")
+                            } else {
+                                t("请核对连接和集团。名称更新仅改显示名称，目标冲突项会跳过。")
+                            }),
+                    ),
             )
             .child(
                 v_flex()
@@ -462,6 +520,8 @@ impl Render for SapConfigImportPage {
                                     .disabled(selected == 0 || committing)
                                     .label(if committing {
                                         t("正在导入…")
+                                    } else if subscription {
+                                        t("应用连接更新")
                                     } else {
                                         t("确认导入")
                                     })

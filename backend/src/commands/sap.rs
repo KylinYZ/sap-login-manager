@@ -151,13 +151,20 @@ fn script_error(error: ScriptError) -> CommandError {
     CommandError::External(error.to_string())
 }
 
+fn login_launch_error(error: sap_automation::SapAutomationError) -> CommandError {
+    match error {
+        sap_automation::SapAutomationError::NotFound => CommandError::SapGuiNotFound,
+        other => CommandError::External(other.to_string()),
+    }
+}
+
 fn launch_login(
     params: SapLoginParams,
     attached_script: Option<(String, String)>,
 ) -> CmdResult<()> {
     let Some((script_path, label)) = attached_script else {
         return sap_automation::login_to_sap(&params)
-            .map_err(|e| CommandError::External(e.to_string()));
+            .map_err(login_launch_error);
     };
 
     // The baseline and polling must share one COM apartment. Return the launch
@@ -176,7 +183,7 @@ fn launch_login(
         drop(params);
         if let Err(e) = attempt {
             let msg = e.to_string();
-            let _ = attempted.send(Err(CommandError::External(msg.clone())));
+            let _ = attempted.send(Err(login_launch_error(e)));
             log.finish(&Err(ScriptError::Com(msg)));
             return;
         }

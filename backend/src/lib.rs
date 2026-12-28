@@ -6,14 +6,20 @@ pub mod bat_parser;
 pub mod commands;
 pub mod crypto;
 pub mod dpapi;
+#[cfg(windows)]
+mod https;
 pub mod models;
 pub mod sap_automation;
+#[cfg(windows)]
+pub mod sap_gui_download;
 pub mod sapconfig;
 pub mod sap_parser;
 pub mod sap_scripting;
 #[cfg(windows)]
 pub mod shortcut_import;
 pub mod storage;
+#[cfg(windows)]
+pub mod updates;
 pub mod window_ctl;
 
 use std::ops::Deref;

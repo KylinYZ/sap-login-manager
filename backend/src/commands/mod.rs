@@ -20,6 +20,8 @@ pub enum CommandError {
     BadMasterPassword,
     /// 主密码尚未设置
     MasterPasswordNotSet,
+    /// No SAP GUI shortcut launcher could be located.
+    SapGuiNotFound,
     /// 输入无效（语言代码 / 环境分类 / 删除模式等）
     InvalidInput(String),
     /// 文件系统错误
@@ -43,6 +45,7 @@ impl std::fmt::Display for CommandError {
                 write!(f, "主密码错误（若刚修改过主密码，请锁定后重新解锁）")
             }
             CommandError::MasterPasswordNotSet => write!(f, "未设置主密码"),
+            CommandError::SapGuiNotFound => write!(f, "未找到 SAP GUI"),
             CommandError::InvalidInput(msg) => write!(f, "{msg}"),
             CommandError::Io(e) => write!(f, "IO 错误: {e}"),
             CommandError::Json(e) => write!(f, "JSON 错误: {e}"),

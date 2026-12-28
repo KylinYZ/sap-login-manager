@@ -12,6 +12,8 @@ pub mod main_page;
 mod panels;
 mod quick_login;
 pub mod sap_import;
+#[cfg(windows)]
+mod sap_gui_download;
 mod sapconfig_page;
 pub mod script_library;
 #[cfg(windows)]
@@ -246,6 +248,10 @@ pub struct SapApp {
     workspace_visible: bool,
     _main_observer: Option<Subscription>,
     #[cfg(windows)]
+    connection_update: Option<(String, sap_backend::sapconfig::ConfigFile)>,
+    #[cfg(windows)]
+    connection_check: Option<Task<()>>,
+    #[cfg(windows)]
     _native_events: Task<()>,
     #[cfg(windows)]
     _upgrade_requests: Option<Task<()>>,
@@ -302,6 +308,10 @@ impl SapApp {
             workspace_visible: false,
             _main_observer: None,
             #[cfg(windows)]
+            connection_update: None,
+            #[cfg(windows)]
+            connection_check: None,
+            #[cfg(windows)]
             _native_events,
             #[cfg(windows)]
             _upgrade_requests,
@@ -318,6 +328,10 @@ impl SapApp {
         self.search_input = Some(page.read(cx).search_input_handle());
         self._main_observer = Some(cx.observe(&page, |_, _, cx| cx.notify()));
         self.main_page = Some(page);
+        #[cfg(windows)]
+        if !crate::preview_mode() && !cfg!(test) {
+            self.check_connection_updates(false, window, cx);
+        }
         cx.notify();
     }
 
@@ -393,6 +407,12 @@ impl SapApp {
         self.master_password = None;
         self.main_page = None;
         self._main_observer = None;
+        #[cfg(windows)]
+        {
+            self.connection_update = None;
+            self.connection_check = None;
+            sap_gui_download::set_subscription_package(cx, None);
+        }
         // v4 Must #4：锁定必须一次复位全部关联状态。否则 active_panel 仍强引用
         // 含 MasterSecret 的表单/导出面板，主密码副本在整个锁定期驻留；
         // 解锁后 main_page 重建，旧面板会被重新渲染出来。
@@ -546,6 +566,18 @@ impl SapApp {
                 )
                 .child(self.workspace_menu(mode, cx))
             })
+            .when(self.show_connection_update(has_panel), |row| {
+                row.child(
+                    Button::new("title-connection-update")
+                        .ghost()
+                        .small()
+                        .label(t("连接有更新"))
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            #[cfg(windows)]
+                            app.open_connection_update(window, cx);
+                        })),
+                )
+            })
             .child(
                 h_flex()
                     .flex_none()
@@ -579,6 +611,120 @@ impl SapApp {
     fn open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
         let page = cx.new(|cx| settings_page::SettingsPage::new(window, cx));
         self.open_panel(t("设置"), "settings", page.into(), window, cx);
+    }
+
+    fn show_connection_update(&self, has_panel: bool) -> bool {
+        #[cfg(windows)]
+        { !has_panel && self.connection_update.is_some() }
+        #[cfg(not(windows))]
+        { let _ = has_panel; false }
+    }
+
+    #[cfg(windows)]
+    fn check_connection_updates(
+        &mut self,
+        manual: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use sap_backend::sapconfig;
+
+        if self.main_page.is_none() || self.connection_check.is_some() {
+            return;
+        }
+        let store = AppState::global(cx).store.clone();
+        let url = store.lock().settings.connection_config_url.clone();
+        let Some(url) = url else {
+            if manual {
+                show_operation_error(window, cx, t("尚未设置连接清单地址"),
+                    t("请在设置的连接更新区域填写事业部清单地址。").to_owned(),
+                    t("保存后可在主菜单检查连接更新。"));
+            }
+            return;
+        };
+        if manual {
+            window.push_notification(t("正在检查连接更新…"), cx);
+        }
+        self.connection_check = Some(cx.spawn_in(window, async move |this, window| {
+            let request_url = url.clone();
+            let result = window.background_executor().spawn(async move {
+                let file = sapconfig::fetch(&request_url)?;
+                let rows = sapconfig::preview_subscription(&store, &file, &request_url)?;
+                Ok::<_, sap_backend::commands::CommandError>((file, rows))
+            }).await;
+            let _ = this.update_in(window, |app, window, cx| {
+                app.connection_check = None;
+                if app.main_page.is_none() || AppState::global(cx).store.lock()
+                    .settings.connection_config_url.as_deref() != Some(url.as_str()) {
+                    return;
+                }
+                if let Ok((file, _)) = &result {
+                    sap_gui_download::set_subscription_package(cx, file.sap_gui_download_url().map(str::to_owned));
+                }
+                match result {
+                    Ok((file, rows)) if rows.iter().any(|row| row.status.has_pending_update()) => {
+                        app.connection_update = Some((url, file));
+                        if manual && app.active_panel.is_none() && !window.has_active_dialog(cx) {
+                            app.open_connection_update(window, cx);
+                        }
+                    }
+                    Ok(_) => {
+                        app.connection_update = None;
+                        if manual {
+                            window.push_notification(t("连接清单没有更新。"), cx);
+                        }
+                    }
+                    Err(error) => show_operation_error(window, cx, t("连接更新检查失败"),
+                        error.to_string(), t("可继续使用本机连接。请核对网络和清单地址后重试。")),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    #[cfg(windows)]
+    fn open_connection_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some((url, file)), Some(main)) = (&self.connection_update, &self.main_page) else {
+            return;
+        };
+        let source = sapconfig_page::ConfigSource::Subscription(url.clone());
+        let rows = sap_backend::sapconfig::preview_subscription(&AppState::global(cx).store, file, url);
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(error) => {
+                self.connection_update = None;
+                show_operation_error(window, cx, t("连接更新检查失败"), error.to_string(),
+                    t("可继续使用本机连接。请核对网络和清单地址后重试。"));
+                cx.notify();
+                return;
+            }
+        };
+        let main = main.downgrade();
+        let weak = cx.entity().downgrade();
+        let page = cx.new(|cx| sapconfig_page::SapConfigImportPage::new(source, rows, main, weak, window, cx));
+        self.open_panel(t("连接更新预览"), "sapconfig", page.into(), window, cx);
+    }
+
+    #[cfg(windows)]
+    fn refresh_connection_update(&mut self, cx: &App) {
+        use sap_backend::sapconfig;
+        if let Some((url, file)) = &self.connection_update {
+            if !sapconfig::preview_subscription(&AppState::global(cx).store, file, url)
+                .is_ok_and(|rows| rows.iter().any(|row| row.status.has_pending_update()))
+            {
+                self.connection_update = None;
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn connection_subscription_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.connection_check = None;
+        self.connection_update = None;
+        sap_gui_download::set_subscription_package(cx, None);
+        self.check_connection_updates(false, window, cx);
+        cx.notify();
     }
 
     /// 打开 SAP 配置导入面板
@@ -660,7 +806,7 @@ impl SapApp {
             );
             return;
         }
-        if self.has_unsaved_credential(cx) {
+        if self.has_unsaved_panel(cx) {
             let app = cx.entity().downgrade();
             credential_form::CredentialForm::confirm_discard(window, cx, move |window, cx| {
                 if let Some(app) = app.upgrade() {
@@ -675,7 +821,7 @@ impl SapApp {
     /// 关于面板
     fn show_about(&mut self, _: &ShowAbout, window: &mut Window, cx: &mut Context<Self>) {
         let version = env!("CARGO_PKG_VERSION").to_string();
-        let panel = cx.new(|_cx| AboutPanel::new(version));
+        let panel = cx.new(|cx| AboutPanel::new(version, window, cx));
         self.open_panel(t("关于"), "about", panel.into(), window, cx);
     }
 
@@ -707,20 +853,18 @@ impl SapApp {
         if self.import_is_committing(cx) {
             return;
         }
-        if let Some(form) = self.active_form() {
-            if form.read(cx).is_saving() {
-                return;
-            }
-            if form.read(cx).is_dirty() {
-                let app = cx.entity().downgrade();
-                let title = title.to_owned();
-                credential_form::CredentialForm::confirm_discard(window, cx, move |_, cx| {
-                    if let Some(app) = app.upgrade() {
-                        app.update(cx, |app, cx| app.set_panel(&title, kind, view.clone(), cx));
-                    }
-                });
-                return;
-            }
+        if self.active_form().is_some_and(|form| form.read(cx).is_saving()) {
+            return;
+        }
+        if self.has_unsaved_panel(cx) {
+            let app = cx.entity().downgrade();
+            let title = title.to_owned();
+            credential_form::CredentialForm::confirm_discard(window, cx, move |_, cx| {
+                if let Some(app) = app.upgrade() {
+                    app.update(cx, |app, cx| app.set_panel(&title, kind, view.clone(), cx));
+                }
+            });
+            return;
         }
         self.set_panel(title, kind, view, cx);
     }
@@ -751,6 +895,13 @@ impl SapApp {
         if let Some(form) = form {
             window.defer(cx, move |window, cx| {
                 form.update(cx, |form, cx| form.request_close(window, cx));
+            });
+        } else if self.has_unsaved_panel(cx) {
+            let app = cx.entity().downgrade();
+            credential_form::CredentialForm::confirm_discard(window, cx, move |_, cx| {
+                if let Some(app) = app.upgrade() {
+                    app.update(cx, |app, cx| app.close_panel_impl(cx));
+                }
             });
         } else {
             self.close_panel_impl(cx);
@@ -866,8 +1017,20 @@ impl SapApp {
             })
     }
 
-    fn has_unsaved_credential(&self, cx: &App) -> bool {
-        self.active_form().is_some_and(|form| form.read(cx).is_dirty())
+    fn has_unsaved_panel(&self, cx: &App) -> bool {
+        if self.active_form().is_some_and(|form| form.read(cx).is_dirty()) {
+            return true;
+        }
+        #[cfg(windows)]
+        if let Some(panel) = &self.active_panel {
+            if let Ok(settings) = panel.clone().downcast::<settings_page::SettingsPage>() {
+                return settings.read(cx).has_unsaved_urls(cx);
+            }
+            if let Ok(about) = panel.clone().downcast::<AboutPanel>() {
+                return about.read(cx).has_unsaved_update_source(cx);
+            }
+        }
+        false
     }
 
     fn open_legacy_import(
@@ -938,6 +1101,10 @@ impl SapApp {
                         PopupMenuItem::new(t("导入连接配置"))
                             .on_click(|_, window, cx| sapconfig_page::pick_and_open(window, cx)),
                     );
+                #[cfg(windows)]
+                let menu = menu.item(app_item(&app, t("检查连接更新"), |app, window, cx| {
+                    app.check_connection_updates(true, window, cx);
+                }));
                 #[cfg(windows)]
                 let menu = menu.item(
                     PopupMenuItem::new(t("导入快捷方式"))
@@ -1082,7 +1249,7 @@ fn window_finish_state_for(cx: &App, wait_for_login: bool) -> WindowFinish {
     };
     if app.read(cx).finish_is_busy(cx, wait_for_login) {
         WindowFinish::Busy
-    } else if app.read(cx).has_unsaved_credential(cx) {
+    } else if app.read(cx).has_unsaved_panel(cx) {
         WindowFinish::Unsaved(app)
     } else {
         WindowFinish::Ready

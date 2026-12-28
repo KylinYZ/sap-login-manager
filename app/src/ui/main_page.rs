@@ -729,6 +729,11 @@ impl MainPage {
 
             let show_error = |window: &mut Window, cx: &mut App| {
                 if let Err(e) = &result {
+                    #[cfg(windows)]
+                    if matches!(e, sap_backend::commands::CommandError::SapGuiNotFound) {
+                        super::sap_gui_download::show_missing(window, cx);
+                        return;
+                    }
                     super::show_operation_error(
                         window,
                         cx,

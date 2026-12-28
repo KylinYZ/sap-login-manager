@@ -5,6 +5,10 @@
 use super::super::i18n::{t, tf};
 use super::super::tokens;
 use gpui_kit::assets::IconName;
+#[cfg(windows)]
+use gpui_kit::component::input::{Input, InputState};
+#[cfg(windows)]
+use gpui_kit::component::Disableable as _;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
@@ -12,6 +16,8 @@ use gpui_kit::component::{
     v_flex, ActiveTheme as _, Icon, Sizable as _, WindowExt as _,
 };
 use gpui_kit::*;
+#[cfg(windows)]
+use sap_backend::updates::{self, Release, Source};
 
 /// 项目主页地址（关于面板展示/复制/打开）
 pub const REPO_URL: &str = "https://github.com/sfhzyq/SAP-LoginManager";
@@ -19,16 +25,144 @@ pub const REPO_URL: &str = "https://github.com/sfhzyq/SAP-LoginManager";
 /// 关于面板（替代弹窗）
 pub struct AboutPanel {
     version: String,
+    #[cfg(windows)]
+    update_sources: [UpdateSource; 2],
+    #[cfg(windows)]
+    update_check: UpdateCheck,
     /// 整页滚动 handle（滚动条 overlay 读取位置用）
     scroll: ScrollHandle,
 }
 
 impl AboutPanel {
-    pub fn new(version: String) -> Self {
+    pub fn new(version: String, _window: &mut Window, _cx: &mut Context<Self>) -> Self {
+        #[cfg(windows)]
+        let update_sources = {
+            let settings = super::super::AppState::global(_cx)
+                .store
+                .lock()
+                .settings
+                .clone();
+            [
+                UpdateSource::new(
+                    settings
+                        .update_github_url
+                        .unwrap_or_else(|| updates::DEFAULT_GITHUB_URL.to_owned()),
+                    "https://github.com/owner/repo",
+                    _window,
+                    _cx,
+                ),
+                UpdateSource::new(
+                    settings.update_gitee_url.unwrap_or_default(),
+                    "https://gitee.com/owner/repo",
+                    _window,
+                    _cx,
+                ),
+            ]
+        };
         Self {
             version,
+            #[cfg(windows)]
+            update_sources,
+            #[cfg(windows)]
+            update_check: UpdateCheck::Idle,
             scroll: ScrollHandle::new(),
         }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn has_unsaved_update_source(&self, cx: &App) -> bool {
+        self.update_sources.iter().any(|source| source.is_dirty(cx))
+    }
+}
+
+#[cfg(windows)]
+struct UpdateSource {
+    input: Entity<InputState>,
+    saved_url: String,
+    _observer: Subscription,
+}
+
+#[cfg(windows)]
+impl UpdateSource {
+    fn new(
+        saved_url: String,
+        placeholder: &'static str,
+        window: &mut Window,
+        cx: &mut Context<AboutPanel>,
+    ) -> Self {
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_url.clone())
+                .placeholder(placeholder)
+        });
+        let observer = cx.observe(&input, |_, _, cx| cx.notify());
+        Self {
+            input,
+            saved_url,
+            _observer: observer,
+        }
+    }
+
+    fn is_dirty(&self, cx: &App) -> bool {
+        self.input.read(cx).value().trim() != self.saved_url
+    }
+}
+
+#[cfg(windows)]
+enum UpdateCheck {
+    Idle,
+    Checking(&'static str),
+    Current(&'static str),
+    Available(&'static str, Release),
+    Failed(&'static str),
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::AboutPanel;
+    use crate::state::AppState;
+    use gpui_kit::{
+        component::{Root, WindowExt as _},
+        AppContext as _, TestAppContext, TestDispatcher,
+    };
+
+    #[test]
+    fn update_channels_render_and_invalid_address_keeps_input() {
+        let mut cx = TestAppContext::build(TestDispatcher::new(0), None);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            AppState::init(cx);
+        });
+        let mut panel = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let about = cx.new(|cx| AboutPanel::new("1.8.2".into(), window, cx));
+            panel = Some(about.clone());
+            Root::new(about, window, cx)
+        });
+        let panel = panel.unwrap();
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        #[cfg(debug_assertions)]
+        {
+            assert!(visual.debug_bounds("about-source-github").is_some());
+            assert!(visual.debug_bounds("about-source-gitee").is_some());
+        }
+        visual.update(|window, cx| {
+            panel.update(cx, |panel, cx| {
+                let input = &panel.update_sources[1].input;
+                input.update(cx, |input, cx| {
+                    input.set_value("https://github.com/wrong/host", window, cx)
+                });
+                panel.check_source(1, window, cx);
+                assert!(window.has_active_dialog(cx));
+                assert!(panel.has_unsaved_update_source(cx));
+                assert_eq!(
+                    panel.update_sources[1].input.read(cx).value().as_str(),
+                    "https://github.com/wrong/host"
+                );
+            });
+        });
     }
 }
 
@@ -141,6 +275,7 @@ impl Render for AboutPanel {
                                             }),
                                     ),
                             )
+                            .children(self.update_section(cx))
                             // ── 中部两列：构建信息卡（左） + 安全须知（右） ──
                             .child(
                                 h_flex()
@@ -197,6 +332,212 @@ impl Render for AboutPanel {
 }
 
 impl AboutPanel {
+    #[cfg(not(windows))]
+    fn update_section(&self, _: &Context<Self>) -> Option<AnyElement> {
+        None
+    }
+
+    #[cfg(windows)]
+    fn update_section(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let checking = matches!(self.update_check, UpdateCheck::Checking(_));
+        let result = match &self.update_check {
+            UpdateCheck::Idle => None,
+            UpdateCheck::Checking(source) => Some(tf("正在通过 {source} 检查…", &[source])),
+            UpdateCheck::Current(source) => {
+                Some(tf("{source} 暂无比当前版本更新的正式版。", &[source]))
+            }
+            UpdateCheck::Available(source, release) => Some(tf(
+                "{source} 已发布 v{version}",
+                &[source, &release.version.to_string()],
+            )),
+            UpdateCheck::Failed(source) => Some(tf("{source} 更新检查失败。", &[source])),
+        };
+        let release = match &self.update_check {
+            UpdateCheck::Available(_, release) => Some(release.url.clone()),
+            _ => None,
+        };
+        Some(
+            v_flex()
+                .gap_2()
+                .p_3()
+                .rounded(cx.theme().radius)
+                .border_1()
+                .border_color(cx.theme().border)
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(t("程序更新")))
+                .child(
+                    div()
+                        .text_size(px(tokens::TS_SM))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(t("填写可信的公开发布仓库地址，检查对应渠道的正式版本。")),
+                )
+                .children(
+                    self.update_sources
+                        .iter()
+                        .enumerate()
+                        .map(|(index, source)| {
+                            let (label, row_id, id) = if index == 0 {
+                                (
+                                    t("GitHub 发布仓库"),
+                                    "about-source-github",
+                                    "about-check-github",
+                                )
+                            } else {
+                                (
+                                    t("Gitee 发布仓库"),
+                                    "about-source-gitee",
+                                    "about-check-gitee",
+                                )
+                            };
+                            let dirty = source.is_dirty(cx);
+                            let empty = source.input.read(cx).value().trim().is_empty();
+                            v_flex()
+                                .debug_selector(|| row_id.into())
+                                .gap_1()
+                                .child(div().text_size(px(tokens::TS_SM)).child(label))
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .child(
+                                            div().flex_1().min_w_0().child(
+                                                Input::new(&source.input).disabled(checking),
+                                            ),
+                                        )
+                                        .child(
+                                            Button::new(id)
+                                                .outline()
+                                                .small()
+                                                .disabled(checking || (empty && !dirty))
+                                                .label(if empty {
+                                                    t("清除地址")
+                                                } else if dirty {
+                                                    t("保存并检查")
+                                                } else {
+                                                    t("检查更新")
+                                                })
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.check_source(index, window, cx)
+                                                    },
+                                                )),
+                                        ),
+                                )
+                        }),
+                )
+                .children(result.map(|result| div().text_size(px(tokens::TS_SM)).child(result)))
+                .children(release.map(|url| {
+                    Button::new("about-open-release")
+                        .primary()
+                        .small()
+                        .label(t("打开发布页"))
+                        .on_click(move |_, _, cx| cx.open_url(&url))
+                }))
+                .into_any_element(),
+        )
+    }
+
+    #[cfg(windows)]
+    fn save_source(
+        &mut self,
+        index: usize,
+        url: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let store = &super::super::AppState::global(cx).store;
+        if let Err(error) = sap_backend::commands::settings::update_settings(store, |settings| {
+            if index == 0 {
+                settings.update_github_url = Some(url.clone());
+            } else {
+                settings.update_gitee_url = (!url.is_empty()).then(|| url.clone());
+            }
+        }) {
+            super::super::show_operation_error(
+                window,
+                cx,
+                t("无法保存发布仓库地址"),
+                error.to_string(),
+                t("请检查本地存储权限后重试。"),
+            );
+            return false;
+        }
+        let source = &mut self.update_sources[index];
+        source.saved_url = url;
+        source.input.update(cx, |input, cx| {
+            input.set_value(source.saved_url.clone(), window, cx)
+        });
+        self.update_check = UpdateCheck::Idle;
+        cx.notify();
+        true
+    }
+
+    #[cfg(windows)]
+    fn check_source(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.update_check, UpdateCheck::Checking(_)) {
+            return;
+        }
+        let input = self.update_sources[index].input.read(cx).value();
+        if input.trim().is_empty() {
+            if self.update_sources[index].is_dirty(cx)
+                && self.save_source(index, String::new(), window, cx)
+            {
+                window.push_notification(t("发布仓库地址已清除。"), cx);
+            }
+            return;
+        }
+        let source = if index == 0 {
+            Source::github(&input)
+        } else {
+            Source::gitee(&input)
+        };
+        let Some(source) = source else {
+            super::super::show_operation_error(
+                window,
+                cx,
+                t("发布仓库地址无效"),
+                t("请输入所选平台的公开发布仓库主页地址。").to_owned(),
+                t("请使用 HTTPS 仓库主页地址，保留所有者和仓库名。"),
+            );
+            return;
+        };
+        let url = source.url();
+        if self.update_sources[index].saved_url == url || self.save_source(index, url, window, cx) {
+            self.check(source, window, cx);
+        }
+    }
+
+    #[cfg(windows)]
+    fn check(&mut self, source: Source, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.update_check, UpdateCheck::Checking(_)) {
+            return;
+        }
+        let name = source.name();
+        let current = self.version.clone();
+        self.update_check = UpdateCheck::Checking(name);
+        cx.notify();
+        cx.spawn_in(window, async move |this, window| {
+            let result = window.background_executor().spawn(async move {
+                updates::check(&source, &current)
+            }).await;
+            let _ = this.update_in(window, |panel, window, cx| {
+                panel.update_check = match result {
+                    Ok(Some(release)) => UpdateCheck::Available(name, release),
+                    Ok(None) => UpdateCheck::Current(name),
+                    Err(error) => {
+                        super::super::show_operation_error(window, cx, t("程序更新检查失败"),
+                            format!("{name} · {error}"),
+                            if name == "Gitee" {
+                                t("请核对 Gitee 仓库地址、网络及正式版发布状态，或通过 GitHub 重试。")
+                            } else {
+                                t("请核对 GitHub 仓库是否公开且有正式版，也可通过 Gitee 重试。")
+                            });
+                        UpdateCheck::Failed(name)
+                    }
+                };
+                cx.notify();
+            });
+        }).detach();
+    }
+
     /// 构建信息卡：运行时 / 口令哈希 / 数据加密（v1.5.6 设计稿版式）
     fn build_info_card(cx: &Context<Self>) -> AnyElement {
         let rows = [

@@ -203,6 +203,15 @@ pub struct AppSettings {
     pub close_to_tray: bool,
     pub default_language: String,
     pub sap_logon_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sap_gui_download_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_config_url: Option<String>,
+    /// Optional public Gitee project used for program update checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_gitee_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_github_url: Option<String>,
     pub theme: String,
     /// 批量登录间隔（秒）
     #[serde(default = "default_batch_interval")]
@@ -273,6 +282,10 @@ impl Default for AppSettings {
             close_to_tray: true,
             default_language: "ZH".to_string(),
             sap_logon_path: None,
+            sap_gui_download_url: None,
+            connection_config_url: None,
+            update_gitee_url: None,
+            update_github_url: None,
             theme: "light".to_string(),
             batch_login_interval: 2,
             always_on_top: false,
