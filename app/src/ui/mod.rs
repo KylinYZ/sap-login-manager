@@ -270,6 +270,13 @@ impl SapApp {
         let weak_app = cx.entity().downgrade();
         let unlock_page =
             cx.new(|cx| unlock_page::UnlockPage::new(is_setup, weak_app, window, cx));
+        #[cfg(windows)]
+        if !is_setup && !cfg!(test) && auth::auto_unlock_enabled() {
+            let page = unlock_page.clone();
+            window.defer(cx, move |window, cx| {
+                page.update(cx, |page, cx| page.start_auto_unlock(window, cx));
+            });
+        }
 
         #[cfg(windows)]
         let _native_events = crate::native_integration::start_event_pump(window, cx);

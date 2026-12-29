@@ -109,6 +109,50 @@ impl UnlockPage {
         }
     }
 
+    #[cfg(windows)]
+    pub(super) fn start_auto_unlock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_setup || authentication_pending(cx) {
+            return;
+        }
+        let store = AppState::global(cx).store.clone();
+        if store.init_error().is_some() {
+            return;
+        }
+        let job = AuthenticationJob::begin(cx);
+        self.submitting = true;
+        cx.notify();
+        cx.spawn_in(window, async move |this, window| {
+            let result = window.background_executor().spawn(async move {
+                auth::try_auto_unlock(&store).map(|master| {
+                    master.map(|mut master| MasterSecret::new(std::mem::take(&mut *master)))
+                })
+            }).await;
+            drop(job);
+            let _ = this.update_in(window, |page, window, cx| {
+                page.submitting = false;
+                cx.notify();
+                let Some(app) = page.weak_app.upgrade() else { return };
+                let root = app.read(cx);
+                if root.main_page.is_some() || root.unlock_page.entity_id() != cx.entity_id() {
+                    return;
+                }
+                match result {
+                    Ok(Some(master)) => page.on_unlocked(master, window, cx),
+                    Ok(None) => {},
+                    Err(error) => super::show_operation_error(
+                        window, cx, t("自动解锁失败"),
+                        if matches!(error, CommandError::BadMasterPassword) {
+                            t("当前 Windows 用户无法使用保存的解锁信息。").into()
+                        } else {
+                            error.to_string()
+                        },
+                        t("请使用主密码解锁，再到设置中重新开启自动解锁。"),
+                    ),
+                }
+            });
+        }).detach();
+    }
+
     /// 提交：首次设置 → 创建主密码；否则 → 校验解锁。
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if authentication_pending(cx) || window.has_active_dialog(cx) {

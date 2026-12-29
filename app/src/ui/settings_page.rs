@@ -295,6 +295,8 @@ fn open_wake_hotkey_dialog(
 }
 
 pub struct SettingsPage {
+    #[cfg(windows)]
+    auto_unlock: bool,
     /// SAP GUI 安装路径输入
     sap_logon_path: Entity<InputState>,
     #[cfg(windows)]
@@ -355,6 +357,8 @@ impl SettingsPage {
         );
 
         Self {
+            #[cfg(windows)]
+            auto_unlock: auth::auto_unlock_enabled(),
             sap_logon_path,
             #[cfg(windows)]
             connection_config_url,
@@ -374,6 +378,47 @@ impl SettingsPage {
     pub(super) fn has_unsaved_urls(&self, cx: &App) -> bool {
         self.connection_config_url.read(cx).value().trim() != self.saved_connection_config_url
             || self.sap_gui_download_url.read(cx).value().trim() != self.saved_sap_gui_download_url
+    }
+
+    #[cfg(windows)]
+    fn toggle_auto_unlock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if super::unlock_page::authentication_pending(cx) || window.has_active_dialog(cx) {
+            return;
+        }
+        let enable = !self.auto_unlock;
+        let master = if enable {
+            let Some(app) = AppState::global(cx).weak_app.as_ref().and_then(WeakEntity::upgrade) else {
+                return;
+            };
+            Some(app.read(cx).master_password())
+        } else {
+            None
+        };
+        let store = AppState::global(cx).store.clone();
+        let job = AuthenticationJob::begin(cx);
+        cx.spawn_in(window, async move |this, window| {
+            let result = window.background_executor().spawn(async move {
+                auth::set_auto_unlock(&store, master.as_ref().map(|master| master.as_str()))
+            }).await;
+            drop(job);
+            let _ = this.update_in(window, |page, window, cx| {
+                page.auto_unlock = auth::auto_unlock_enabled();
+                window.refresh();
+                cx.notify();
+                match result {
+                    Ok(()) => window.push_notification(if enable {
+                        t("已开启自动解锁，下次启动生效。")
+                    } else {
+                        t("已关闭自动解锁。")
+                    }, cx),
+                    Err(error) => super::show_operation_error(
+                        window, cx, t("无法更改自动解锁"), error.to_string(),
+                        t("请根据提示排除问题后重试。"),
+                    ),
+                }
+            });
+        }).detach();
+        cx.notify();
     }
 
     #[cfg(windows)]
@@ -795,6 +840,15 @@ impl Render for SettingsPage {
             .child(
                 card(
                     vec![
+                        #[cfg(windows)]
+                        toggle_row(
+                            "set-auto-unlock",
+                            t("启动时自动解锁"),
+                            Some(t("使用当前 Windows 账号保护解锁信息。手动锁定后仍需输入主密码。")),
+                            self.auto_unlock,
+                            cx,
+                            Self::toggle_auto_unlock,
+                        ),
                         choice_row(
                             "set-clip",
                             t("剪贴板自动清空"),
