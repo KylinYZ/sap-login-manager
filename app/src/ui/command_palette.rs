@@ -16,6 +16,7 @@ use sap_backend::models::{Credential, Group};
 
 use crate::state::AppState;
 
+use super::cred_filter::retain_active_connections;
 use super::main_page::MainPage;
 use super::tokens;
 
@@ -24,7 +25,12 @@ const MAX_ROWS: usize = 8;
 
 /// 命令面板导航键（↑↓/Enter/Esc）是否应放行给系统 / 输入框。
 /// 抽成纯函数以便单测钉死「任意修饰键（尤其 shift）都不触发登录」。
-fn modifiers_block_navigation(control: bool, alt: bool, platform: bool, shift: bool) -> bool {
+pub(super) fn modifiers_block_navigation(
+    control: bool,
+    alt: bool,
+    platform: bool,
+    shift: bool,
+) -> bool {
     control || alt || platform || shift
 }
 
@@ -68,8 +74,22 @@ fn fuzzy_score(query: &[char], text: &str) -> Option<i64> {
     Some(score)
 }
 
-/// 单条凭据的最佳匹配分（多字段取最高）
-fn best_score(query: &[char], cred: &Credential, group_name: &str) -> Option<i64> {
+/// 每个词取各字段中的最高分，所有词均命中才保留。显示名放在首位，权重略高。
+pub(super) fn search_score(terms: &[Vec<char>], fields: &[&str]) -> Option<i64> {
+    terms.iter().try_fold(0, |total, term| {
+        let best = fields
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| !field.is_empty())
+            .filter_map(|(i, field)| {
+                fuzzy_score(term, field).map(|s| s + if i == 0 { 4 } else { 0 })
+            })
+            .max()?;
+        Some(total + best)
+    })
+}
+
+fn palette_score(terms: &[Vec<char>], cred: &Credential, group_name: &str) -> Option<i64> {
     let display = cred
         .display_name
         .as_deref()
@@ -84,20 +104,7 @@ fn best_score(query: &[char], cred: &Credential, group_name: &str) -> Option<i64
         group_name,
         cred.environment.as_str(),
     ];
-    let mut best: Option<i64> = None;
-    for (i, f) in fields.iter().enumerate() {
-        if f.is_empty() {
-            continue;
-        }
-        if let Some(s) = fuzzy_score(query, f) {
-            // 显示名（首个字段）权重略高
-            let s = if i == 0 { s + 4 } else { s };
-            if best.map(|b| s > b).unwrap_or(true) {
-                best = Some(s);
-            }
-        }
-    }
-    best
+    search_score(terms, &fields)
 }
 
 /// 命令面板
@@ -130,7 +137,7 @@ impl CommandPalette {
         let store = AppState::global(cx).store.clone();
         // v5 Should #16：加载失败要显式告知，不能静默显示空列表／「未找到匹配」
         let mut load_error: Vec<String> = Vec::new();
-        let credentials = match cred_cmd::get_credentials(&store) {
+        let mut credentials = match cred_cmd::get_credentials(&store) {
             Ok(c) => c,
             Err(e) => {
                 log::warn!("命令面板加载凭据失败：{e}");
@@ -146,6 +153,7 @@ impl CommandPalette {
                 Vec::new()
             }
         };
+        retain_active_connections(&mut credentials, &groups);
         let load_error = (!load_error.is_empty()).then(|| load_error.join("；"));
         if let Some(ref err) = load_error {
             window.push_notification(tf("加载失败：{e}", &[err]), cx);
@@ -241,18 +249,17 @@ impl CommandPalette {
                 .collect()
         } else {
             // 多关键词：空格分隔，每个词都需命中至少一个字段
-            let terms: Vec<Vec<char>> = q.split_whitespace().map(|term| term.chars().collect()).collect();
+            let terms: Vec<Vec<char>> = q
+                .split_whitespace()
+                .map(|term| term.chars().collect())
+                .collect();
             let mut scored: Vec<(i64, usize)> = self
                 .credentials
                 .iter()
                 .enumerate()
                 .filter_map(|(i, c)| {
                     let gname = self.group_name_of(c);
-                    let mut total = 0i64;
-                    for t in &terms {
-                        total += best_score(t, c, &gname)?;
-                    }
-                    Some((total, i))
+                    palette_score(&terms, c, &gname).map(|score| (score, i))
                 })
                 .collect();
             scored.sort_by_key(|s| std::cmp::Reverse(s.0));
@@ -478,7 +485,35 @@ impl Render for CommandPalette {
 
 #[cfg(test)]
 mod tests {
-    use super::modifiers_block_navigation;
+    use super::{modifiers_block_navigation, retain_active_connections, Credential, Group};
+
+    #[test]
+    fn palette_snapshot_excludes_archived_connections() {
+        let groups = [Group {
+            id: "archived".into(),
+            group_name: "Archived".into(),
+            entries: Vec::new(),
+            is_system: false,
+            is_default: false,
+            archived: true,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        }];
+        let mut credentials = vec![
+            Credential {
+                id: "archived-connection".into(),
+                group_id: Some("archived".into()),
+                ..Default::default()
+            },
+            Credential {
+                id: "visible".into(),
+                ..Default::default()
+            },
+        ];
+        assert!(retain_active_connections(&mut credentials, &groups));
+        assert_eq!(credentials.len(), 1);
+        assert_eq!(credentials[0].id, "visible");
+    }
 
     /// v5 Should #10：Shift+Enter 的 key 仍是 "enter"，必须和 Ctrl/Alt/
     /// Platform 一样被放行，否则会误发起 SAP 登录。

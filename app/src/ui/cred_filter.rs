@@ -5,6 +5,20 @@
 
 use super::i18n::t;
 use sap_backend::models::{Credential, Group};
+use std::collections::HashSet;
+
+pub(super) use sap_backend::storage::archived_group_ids;
+
+pub(super) fn is_archived_connection(cred: &Credential, archived_ids: &HashSet<&str>) -> bool {
+    cred.group_id.as_deref().is_some_and(|id| archived_ids.contains(id))
+}
+
+pub(super) fn retain_active_connections(credentials: &mut Vec<Credential>, groups: &[Group]) -> bool {
+    let archived_ids = archived_group_ids(groups);
+    let before = credentials.len();
+    credentials.retain(|cred| !is_archived_connection(cred, &archived_ids));
+    credentials.len() < before
+}
 
 /// 列表排序方式（置顶项恒定排最前）
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -126,9 +140,37 @@ mod tests {
             entries: vec![],
             is_system: id.starts_with("group-") && id != "group-default",
             is_default: id == "group-default",
+            archived: false,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         }
+    }
+
+    #[test]
+    fn archived_visibility_uses_group_membership_even_for_favorite_connections() {
+        let mut archived = group("old-project", "旧项目");
+        archived.archived = true;
+        let mut protected = group("group-default", "默认");
+        protected.archived = true;
+        let groups = [archived, protected, group("active-project", "当前项目")];
+        let ids = archived_group_ids(&groups);
+        let mut cred = Credential {
+            is_favorite: true,
+            group_id: Some("old-project".into()),
+            ..Default::default()
+        };
+        assert!(is_archived_connection(&cred, &ids));
+        for group_id in [Some("group-default"), Some("active-project"), None] {
+            cred.group_id = group_id.map(str::to_owned);
+            assert!(!is_archived_connection(&cred, &ids));
+        }
+        let mut credentials = vec![
+            cred,
+            Credential { group_id: Some("old-project".into()), ..Default::default() },
+        ];
+        assert!(retain_active_connections(&mut credentials, &groups));
+        assert_eq!(credentials.len(), 1);
+        assert!(credentials[0].is_favorite);
     }
 
     #[test]

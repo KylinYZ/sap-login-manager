@@ -49,7 +49,9 @@ fn environment_choices() -> [(&'static str, &'static str); 5] {
     ]
 }
 
-use super::cred_filter::{SortBy, credential_in_group, env_alias, env_rank, within_recent_days};
+use super::cred_filter::{
+    SortBy, credential_in_group, env_alias, env_rank, retain_active_connections, within_recent_days,
+};
 pub(crate) use super::cred_filter::{group_display_name, system_group_env};
 
 /// 分组下拉弹层：菜单行（勾选标记 + 名称 + 数量徽标）。主题色由调用方传入。
@@ -156,13 +158,14 @@ pub struct MainPage {
     /// 环境快速筛选 chip（v1.2.0）：None=全部，Some("production")=指定环境；
     /// 与搜索 env: 语法、分组筛选结果层 AND 叠加，互不改写
     env_filter: Option<String>,
-    /// 全量凭证（存储返回顺序：收藏 → 登录次数 → 最后登录）
+    /// 日常可见凭据（存储返回顺序：收藏 → 登录次数 → 最后登录）
     credentials: Vec<Credential>,
+    has_archived_connections: bool,
     /// 分组
     groups: Vec<Group>,
     /// 默认分组 ID（选中时显示全部，与 Tauri 版一致）
     default_group_id: Option<String>,
-    /// 筛选结果是全量凭据的下标，每次替换全量数据后重算。
+    /// 筛选结果是可见凭据的下标，每次重载后重算。
     filtered: Vec<usize>,
     /// 置顶的凭据 ID
     pinned: HashSet<String>,
@@ -174,9 +177,10 @@ pub struct MainPage {
     /// 当前排序方式
     sort_by: SortBy,
     /// 多选中的凭据 ID
-    pub(crate) selected: HashSet<String>,
-    /// 最近一次点选的卡片序号（Shift 范围选择基准）
-    pub(crate) last_selected_ix: Option<usize>,
+    selected: HashSet<String>,
+    /// Shift 起点是连接 ID，方向键当前位置单独记录。
+    selection_anchor: Option<String>,
+    keyboard_selected_ix: Option<usize>,
     /// 登录进行中（防重复触发）
     logging_in: bool,
     last_login_request: Option<std::time::Instant>,
@@ -221,7 +225,7 @@ impl MainPage {
         let store = AppState::global(cx).store.clone();
         // v5 Should #16：加载失败必须让用户看见，不能只写 no-op log 后显示空列表
         let mut load_error: Vec<String> = Vec::new();
-        let credentials = match cred_cmd::get_credentials(&store) {
+        let mut credentials = match cred_cmd::get_credentials(&store) {
             Ok(c) => c,
             Err(e) => {
                 log::warn!("加载凭据失败：{e}");
@@ -229,7 +233,7 @@ impl MainPage {
                 Vec::new()
             }
         };
-        let groups = match cred_cmd::get_groups(&store) {
+        let mut groups = match cred_cmd::get_groups(&store) {
             Ok(g) => g,
             Err(e) => {
                 log::warn!("加载分组失败：{e}");
@@ -237,6 +241,8 @@ impl MainPage {
                 Vec::new()
             }
         };
+        let has_archived_connections = retain_active_connections(&mut credentials, &groups);
+        groups.retain(|group| !group.is_archived());
         let load_error = (!load_error.is_empty()).then(|| load_error.join("；"));
         if let Some(ref err) = load_error {
             window.push_notification(tf("加载失败：{e}", &[err]), cx);
@@ -284,6 +290,7 @@ impl MainPage {
             recent_days: if settings.recent_days == 0 { 7 } else { settings.recent_days },
             env_filter: None,
             credentials,
+            has_archived_connections,
             groups,
             default_group_id,
             filtered: Vec::new(),
@@ -295,7 +302,8 @@ impl MainPage {
             saving_list_change: false,
             sort_by: SortBy::Default,
             selected: HashSet::new(),
-            last_selected_ix: None,
+            selection_anchor: None,
+            keyboard_selected_ix: None,
             logging_in: false,
             last_login_request: None,
             simple_selection: None,
@@ -336,15 +344,30 @@ impl MainPage {
         }
         let store = AppState::global(cx).store.clone();
         let mut errors: Vec<String> = Vec::new();
-        match cred_cmd::get_credentials(&store) {
-            Ok(c) => self.credentials = c,
+        let credentials = match cred_cmd::get_credentials(&store) {
+            Ok(c) => Some(c),
             Err(e) => {
                 log::warn!("刷新凭据失败，保留上次数据：{e}");
                 errors.push(tf("凭据：{e}", &[&e.to_string()]));
+                None
             }
-        }
+        };
         match cred_cmd::get_groups(&store) {
-            Ok(g) => self.groups = g,
+            Ok(mut groups) => {
+                if let Some(mut credentials) = credentials {
+                    self.has_archived_connections =
+                        retain_active_connections(&mut credentials, &groups);
+                    self.credentials = credentials;
+                }
+                if self.selected_group.as_deref().is_some_and(|id| {
+                    groups.iter().any(|group| group.id == id && group.is_archived())
+                }) {
+                    self.selected_group = None;
+                    self.env_filter = None;
+                }
+                groups.retain(|group| !group.is_archived());
+                self.groups = groups;
+            }
             Err(e) => {
                 log::warn!("刷新分组失败，保留上次数据：{e}");
                 errors.push(tf("分组：{e}", &[&e.to_string()]));
@@ -443,8 +466,9 @@ impl MainPage {
 
     /// 重算筛选结果（搜索 + 环境 chip + 分组）
     fn refilter(&mut self) {
-        // 重排后原序号可能指向别的卡片，复位 Shift 范围选择和方向键起点。
-        self.last_selected_ix = None;
+        // 新的搜索、分组或排序结果重新建立 Shift 起点和方向键位置。
+        self.selection_anchor = None;
+        self.keyboard_selected_ix = None;
         let q = self.search_query.to_lowercase();
         let selected_group = self.selected_group.as_deref();
         let env_filter = self.env_filter.as_deref();
@@ -602,14 +626,16 @@ impl MainPage {
     /// 清空多选
     fn clear_selection(&mut self, cx: &mut Context<Self>) {
         self.selected.clear();
-        self.last_selected_ix = None;
+        self.selection_anchor = None;
+        self.keyboard_selected_ix = None;
         cx.notify();
     }
 
     /// 全选 / 取消全选（当前展示的全部凭据）
     fn toggle_select_all(&mut self, cx: &mut Context<Self>) {
         if !self.filtered.is_empty() && self.selected.len() == self.filtered.len() {
-            self.selected.clear();
+            self.clear_selection(cx);
+            return;
         } else {
             self.selected = self
                 .filtered
@@ -620,36 +646,62 @@ impl MainPage {
         cx.notify();
     }
 
-    /// Ctrl 点选：切换单个凭据选中态
-    pub(crate) fn toggle_select(&mut self, cred_id: String, ix: usize, cx: &mut Context<Self>) {
-        if !self.selected.remove(&cred_id) {
-            self.selected.insert(cred_id);
+    /// 单击卡片时仅选当前项，同时建立下一次 Shift 的起点。
+    pub(crate) fn select_single(&mut self, cred_id: &str, ix: usize, cx: &mut Context<Self>) {
+        if self.filtered_credential(ix).is_none_or(|c| c.id != cred_id) {
+            return;
         }
-        self.last_selected_ix = Some(ix);
+        self.selected.clear();
+        self.selected.insert(cred_id.to_owned());
+        self.selection_anchor = Some(cred_id.to_owned());
+        self.keyboard_selected_ix = Some(ix);
         cx.notify();
     }
 
-    /// Shift 范围选择（从上次点选卡片到当前卡片）
-    pub(crate) fn select_range(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let Some(start) = self.last_selected_ix else {
-            self.selected.insert(
-                self.filtered_credential(ix)
-                    .map(|c| c.id.clone())
-                    .unwrap_or_default(),
-            );
-            self.last_selected_ix = Some(ix);
-            cx.notify();
+    /// Ctrl 点选只切换当前项，复选框按控件回传的状态更新当前项。
+    pub(crate) fn select_item(
+        &mut self,
+        cred_id: &str,
+        ix: usize,
+        checked: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.filtered_credential(ix).is_none_or(|c| c.id != cred_id) {
+            return;
+        }
+        let checked = checked.unwrap_or_else(|| !self.selected.contains(cred_id));
+        if checked {
+            self.selected.insert(cred_id.to_owned());
+        } else {
+            self.selected.remove(cred_id);
+        }
+        if self.selected.is_empty() {
+            self.clear_selection(cx);
+            return;
+        }
+        if checked {
+            self.selection_anchor = Some(cred_id.to_owned());
+            self.keyboard_selected_ix = Some(ix);
+        }
+        cx.notify();
+    }
+
+    /// Shift 只加入当前列表中起点和终点之间的项，保留已有选区。
+    pub(crate) fn select_range(&mut self, cred_id: &str, ix: usize, cx: &mut Context<Self>) {
+        if self.filtered_credential(ix).is_none_or(|c| c.id != cred_id) {
+            return;
+        }
+        let start = self.selection_anchor.as_ref().and_then(|anchor| {
+            self.filtered.iter().position(|&i| &self.credentials[i].id == anchor)
+        });
+        let Some(start) = start else {
+            self.select_single(cred_id, ix, cx);
             return;
         };
-        let (lo, hi) = (start.min(ix), start.max(ix));
-        if let Some(slice) = self
-            .filtered
-            .get(lo..=hi.min(self.filtered.len().saturating_sub(1)))
-        {
-            for &index in slice {
-                self.selected.insert(self.credentials[index].id.clone());
-            }
+        for &index in &self.filtered[start.min(ix)..=start.max(ix)] {
+            self.selected.insert(self.credentials[index].id.clone());
         }
+        self.keyboard_selected_ix = Some(ix);
         cx.notify();
     }
 
@@ -956,6 +1008,7 @@ impl MainPage {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down));
         if visible.is_empty() {
+            let all_archived = self.credentials.is_empty() && self.has_archived_connections;
             return root
                 .child(
                     v_flex()
@@ -964,13 +1017,23 @@ impl MainPage {
                         .child(
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(t("精简模式没有可见连接")),
+                                .child(if all_archived {
+                                    t("所有连接均已归档，可在「分组管理」恢复。")
+                                } else {
+                                    t("精简模式没有可见连接")
+                                }),
                         )
                         .child(
                             Button::new("simple-show-connections")
                                 .outline()
-                                .label(t("选择要显示的连接"))
-                                .on_click(|_, window, cx| super::request_full_mode(window, cx)),
+                                .label(if all_archived { t("分组管理") } else { t("选择要显示的连接") })
+                                .on_click(move |_, window, cx| {
+                                    if all_archived {
+                                        super::request_open_group_manager(window, cx);
+                                    } else {
+                                        super::request_full_mode(window, cx);
+                                    }
+                                }),
                         ),
                 )
                 .into_any_element();
@@ -2439,26 +2502,26 @@ impl MainPage {
             self.login(id, window, cx);
         } else if !simple && key == "arrowdown" && !is_searching && !self.filtered.is_empty() {
             cx.stop_propagation();
-            let cur = self.last_selected_ix.unwrap_or(0);
+            let cur = self.keyboard_selected_ix.unwrap_or(0);
             let next = (cur + 1).min(self.filtered.len() - 1);
             if next != cur {
                 self.selected.clear();
                 if let Some(id) = self.filtered_credential(next).map(|c| c.id.clone()) {
                     self.selected.insert(id);
                 }
-                self.last_selected_ix = Some(next);
+                self.keyboard_selected_ix = Some(next);
                 cx.notify();
             }
         } else if !simple && key == "arrowup" && !is_searching && !self.filtered.is_empty() {
             cx.stop_propagation();
-            let cur = self.last_selected_ix.unwrap_or(0);
+            let cur = self.keyboard_selected_ix.unwrap_or(0);
             let prev = cur.saturating_sub(1);
             if prev != cur {
                 self.selected.clear();
                 if let Some(id) = self.filtered_credential(prev).map(|c| c.id.clone()) {
                     self.selected.insert(id);
                 }
-                self.last_selected_ix = Some(prev);
+                self.keyboard_selected_ix = Some(prev);
                 cx.notify();
             }
         }
@@ -2478,7 +2541,7 @@ impl Render for MainPage {
             self.view_mode = store.settings.view_mode;
             self.compact_mode = store.settings.compact_mode;
         }
-        if self.credentials.is_empty() && self.load_error.is_none() {
+        if self.credentials.is_empty() && !self.has_archived_connections && self.load_error.is_none() {
             return self.render_first_run(cx);
         }
         if self.view_mode == ViewMode::Simple && self.load_error.is_none() {
@@ -2569,7 +2632,9 @@ impl Render for MainPage {
                                 .text_center()
                                 .text_size(px(super::tokens::TS_BASE))
                                 .text_color(cx.theme().muted_foreground)
-                                .child(if empty_all {
+                                .child(if empty_all && self.has_archived_connections {
+                                    t("所有连接均已归档，可在「分组管理」恢复。").to_string()
+                                } else if empty_all {
                                     t("暂无凭据\n按 Ctrl+N 新增，或从 SAP 配置导入").to_string()
                                 } else if is_searching {
                                     t("未找到匹配的凭据").to_string()
@@ -2749,6 +2814,78 @@ impl Render for MainPage {
                 root.child(self.render_delete_confirm_dialog(cred_id, cx))
             })
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AppState, MainPage, MasterSecret, SortBy};
+    use gpui_kit::component::Root;
+    use gpui_kit::{AppContext as _, TestAppContext, TestDispatcher};
+    use sap_backend::models::{Credential, Group};
+
+    #[test]
+    fn range_selection_respects_visible_order_and_clears_its_anchor_on_refresh() {
+        let mut cx = TestAppContext::build(TestDispatcher::new(0), None);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            AppState::init(cx);
+            let mut store = AppState::global(cx).store.lock();
+            store.settings.default_group.clear();
+            store.settings.hidden_in_simple.clear();
+            store.settings.pinned_credential_ids = vec!["bb".into()];
+            store.groups = vec![Group {
+                id: "project".into(),
+                group_name: "Project".into(),
+                entries: vec!["bb".into()],
+                is_system: false,
+                is_default: false,
+                archived: false,
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+            }];
+            store.credentials = ["cc", "bb", "aa", "dd"]
+                .into_iter()
+                .map(|id| Credential {
+                    id: id.into(),
+                    connection_id: id.into(),
+                    environment: if id == "dd" { "production" } else { "test" }.into(),
+                    group_id: (id == "bb").then(|| "project".into()),
+                    is_favorite: id == "bb",
+                    ..Default::default()
+                })
+                .collect();
+        });
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let page = cx.new(|cx| MainPage::new(MasterSecret::new("fixture".into()), window, cx));
+            page.update(cx, |page, cx| {
+                page.sort_by = SortBy::Name;
+                page.apply_search("env:测试", cx);
+                assert_eq!(page.filtered.len(), 3);
+                page.select_single("cc", 2, cx);
+                page.select_range("bb", 0, cx);
+                assert_eq!(page.selected_ids(), ["bb", "aa", "cc"]);
+
+                page.apply_search("env:测试", cx);
+                page.select_range("aa", 1, cx);
+                assert_eq!(page.selected_ids(), ["aa"]);
+
+                page.drill_to_group("project".into(), cx);
+                AppState::global(cx).store.lock().groups[0].archived = true;
+                page.refresh(cx);
+                assert_eq!(page.selected_group, None);
+                assert!(page.has_archived_connections);
+                assert!(page.filtered.iter().all(|&ix| page.credentials[ix].id != "bb"));
+                assert!(page.simple_visible.iter().all(|&ix| page.credentials[ix].id != "bb"));
+
+                AppState::global(cx).store.lock().groups[0].archived = false;
+                page.refresh(cx);
+                assert!(!page.has_archived_connections);
+                assert!(page.filtered_credential(0).is_some_and(|cred| cred.id == "bb" && cred.is_favorite));
+            });
+            Root::new(page, window, cx)
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
     }
 }
 

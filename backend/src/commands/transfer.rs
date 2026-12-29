@@ -233,6 +233,7 @@ pub fn import_bat_credentials(
     let mut guard = store
         .lock()
         .map_err(|e| CommandError::Other(e.to_string()))?;
+    super::credentials::reject_archived_group(&guard, group_id.as_deref())?;
 
     // 先验证主密码：导入会用该密码重新加密，密码错误会导致新凭据永远无法解密
     verify_or_bad_master(&guard, master_password)?;
@@ -417,7 +418,7 @@ fn merge_import_groups(
     // v4 Consider #23：同名判定只查目标库原有分组，不能命中本轮刚 push 的
     // bundle 内其它分组，否则源库里两个同名自建分组会被拉平成一个
     let base_len = target.len();
-    for group in groups {
+    for mut group in groups {
         let existing_id = if target.iter().any(|g| g.id == group.id) {
             Some(group.id.clone())
         } else if !group.is_system && !group.is_default {
@@ -433,6 +434,9 @@ fn merge_import_groups(
                 remap.insert(group.id.clone(), id);
             }
             None => {
+                if group.is_system || group.is_default {
+                    group.archived = false;
+                }
                 remap.insert(group.id.clone(), group.id.clone());
                 target.push(group);
                 added += 1;
@@ -547,6 +551,7 @@ mod tests {
             entries: Vec::new(),
             is_system: false,
             is_default: false,
+            archived: false,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
@@ -614,6 +619,25 @@ mod tests {
         assert_eq!(added2, 0);
         assert_eq!(remap2["src-id"], "local-id");
         assert_eq!(target.len(), 3);
+    }
+
+    #[test]
+    fn archive_round_trips_for_new_groups_and_keeps_local_state_on_merge() {
+        let mut local = vec![group("local", "Same ID"), group("retained", "Same Name")];
+        local[1].archived = true;
+        let mut same_id = group("local", "Other Name");
+        same_id.archived = true;
+        let mut new = group("new", "New Group");
+        new.archived = true;
+        let legacy: Group = serde_json::from_str(r#"{"id":"legacy","group_name":"Old Group"}"#).unwrap();
+        assert!(!legacy.archived);
+        let incoming = vec![same_id, group("source", "Same Name"), new, legacy];
+        let incoming = serde_json::from_str(&serde_json::to_string(&incoming).unwrap()).unwrap();
+        let (remap, added) = merge_import_groups(&mut local, incoming);
+        assert_eq!(added, 2);
+        assert_eq!(remap["local"], "local");
+        assert_eq!(remap["source"], "retained");
+        assert_eq!(storage::archived_group_ids(&local), ["retained", "new"].into());
     }
 
     /// 回归 v4 Consider #23：bundle 自身 id 不同但同名的分组不应被合并

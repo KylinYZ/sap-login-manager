@@ -1233,7 +1233,7 @@ impl CredentialForm {
                     },
                 ));
                 // 自定义分组
-                for g in custom_groups.iter() {
+                for g in custom_groups.iter().filter(|g| !g.archived) {
                     let checked = group_id.as_deref() == Some(g.id.as_str());
                     let gid = g.id.clone();
                     let weak_item = weak.clone();

@@ -330,6 +330,29 @@ fn en_lookup(key: &'static str) -> &'static str {
         "重命名分组" => "Rename Group",
         "删除分组" => "Delete Group",
         "设为默认分组" => "Set as Default",
+        "归档" => "Archive",
+        "归档分组" => "Archive Group",
+        "恢复" => "Restore",
+        "已归档（{}）" => "Archived ({})",
+        "分组已归档" => "Group archived",
+        "分组已恢复" => "Group restored",
+        "归档失败" => "Archive failed",
+        "保存设置失败" => "Failed to save settings",
+        "该分组是启动默认分组。" => "This group is the startup default.",
+        "请先取消该分组的启动默认设置。" => "Unset this group as the startup default first.",
+        "归档分组「{name}」及其中的 {count} 个连接？" => {
+            "Archive group “{name}” and its {count} connections?"
+        }
+        "归档后，这些连接会从完全模式、精简模式、快速登录、命令面板、收藏和最近登录中收起。可在「分组管理」恢复。" => {
+            "These connections will be hidden from Full Mode, Compact Mode, Quick Login, the Command Palette, Favorites, and Recent Logins. You can restore the group in Group Management."
+        }
+        "所有连接均已归档，可在「分组管理」恢复。" => {
+            "All connections are archived. You can restore them in Group Management."
+        }
+        "该连接所在分组已归档。" => "This connection belongs to an archived group.",
+        "请在「分组管理」恢复分组后再登录。" => {
+            "Restore the group in Group Management before logging in."
+        }
         "取消默认（启动时打开全部分组）" => "Unset default (open All on start)",
         "项" => "items",
 

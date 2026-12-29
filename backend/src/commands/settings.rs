@@ -23,6 +23,12 @@ pub fn update_settings(
     let mut s = store.lock().map_err(poisoned)?;
     let old = s.settings.clone();
     update(&mut s.settings);
+    if s.settings.default_group != old.default_group {
+        if let Err(e) = super::credentials::reject_archived_group(&s, Some(&s.settings.default_group)) {
+            s.settings = old;
+            return Err(e);
+        }
+    }
     // 持久化失败则回滚内存，避免内存/磁盘分叉
     if let Err(e) = storage::save_store(&s) {
         s.settings = old;

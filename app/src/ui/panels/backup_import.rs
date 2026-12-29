@@ -67,7 +67,7 @@ impl BackupImportPanel {
         let store = AppState::global(cx).store.clone();
         let custom_groups = {
             let s = store.lock();
-            s.groups.iter().filter(|g| !g.is_system).cloned().collect()
+            s.groups.iter().filter(|g| !g.is_system && !g.archived).cloned().collect()
         };
         Self {
             source: ImportSource::Backup,

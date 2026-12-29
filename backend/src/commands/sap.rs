@@ -1,3 +1,4 @@
+use super::credentials::{check_login_credential, login_credential};
 use crate::commands::{CmdResult, CommandError};
 use crate::models::{Credential, SapConnection, StoreData};
 use crate::sap_automation::{self, SapLoginParams};
@@ -41,14 +42,7 @@ fn login_core(
     let (params, attached_script) = {
         let s = store.lock().map_err(poisoned)?;
 
-        let cred = s
-            .credentials
-            .iter()
-            .find(|c| c.id == credential_id)
-            .ok_or_else(|| CommandError::NotFound {
-                entity: "凭据",
-                id: credential_id.clone(),
-            })?;
+        let cred = login_credential(&s, &credential_id)?;
 
         // SNC SSO 模式下无需密码，跳过解密避免空密码解密报错
         let password = if cred.snc_enabled && cred.snc_sso {
@@ -94,6 +88,7 @@ fn login_core(
     };
 
     // 阶段2：不加锁发起 SAP 登录。
+    check_login_credential(store, &credential_id)?;
     launch_login(params, attached_script)?;
 
     // 阶段3：重新加锁，自增登录次数并更新最后登录时间。
@@ -214,14 +209,7 @@ pub fn run_script_for_credential(
 ) -> CmdResult<ScriptRunResult> {
     let (target, label) = {
         let s = store.lock().map_err(poisoned)?;
-        let cred = s
-            .credentials
-            .iter()
-            .find(|cred| cred.id == credential_id)
-            .ok_or_else(|| CommandError::NotFound {
-                entity: "凭据",
-                id: credential_id.clone(),
-            })?;
+        let cred = login_credential(&s, &credential_id)?;
         let target = SessionIdentity {
             system: cred.system_id.clone(),
             client: cred.client.clone(),
@@ -234,6 +222,7 @@ pub fn run_script_for_credential(
     let log = RunLog::begin("脚本库执行", &label, &script_name(path), &script_path);
     let result = (|| {
         let sessions = ScriptSessions::capture().map_err(script_error)?;
+        check_login_credential(store, &credential_id)?;
         if sessions
             .run_existing(&target, path, &log)
             .map_err(script_error)?
@@ -243,7 +232,8 @@ pub fn run_script_for_credential(
             });
         }
         log.note("未找到匹配会话，发起登录并等待新的已登录会话");
-        login_to_sap_no_script(store, master_password, credential_id)?;
+        login_to_sap_no_script(store, master_password, credential_id.clone())?;
+        check_login_credential(store, &credential_id)?;
         sessions
             .run_after_login(&target, path, &log)
             .map_err(script_error)?;
@@ -569,14 +559,18 @@ pub fn import_sap_connections(
                 if let Some(gid) = group_cache.get(ws_name) {
                     gid.clone()
                 } else {
-                    // 查找已有同名自建分组
+                    // 复用活动分组。只有已归档的同名分组时，导入到内置默认分组。
                     let existing = s
                         .groups
                         .iter()
-                        .find(|g| g.group_name == *ws_name && !g.is_system && !g.is_default)
-                        .map(|g| g.id.clone());
-                    let gid = if let Some(id) = existing {
-                        id
+                        .filter(|g| g.group_name == *ws_name && !g.is_system && !g.is_default)
+                        .min_by_key(|g| g.is_archived());
+                    let gid = if let Some(group) = existing {
+                        if group.is_archived() {
+                            default_group_id.clone()
+                        } else {
+                            group.id.clone()
+                        }
                     } else {
                         // 创建新分组
                         let new_group = crate::models::Group {
@@ -585,6 +579,7 @@ pub fn import_sap_connections(
                             entries: Vec::new(),
                             is_system: false,
                             is_default: false,
+                            archived: false,
                             created_at: now,
                             updated_at: now,
                         };

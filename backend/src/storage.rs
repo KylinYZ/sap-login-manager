@@ -5,6 +5,7 @@ use crate::crypto::{
 use crate::models::{Group, StoreData};
 use chrono::Utc;
 use serde_json;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -166,6 +167,7 @@ fn create_default_groups() -> Vec<Group> {
             entries: Vec::new(),
             is_system,
             is_default,
+            archived: false,
             created_at: now,
             updated_at: now,
         })
@@ -184,6 +186,7 @@ fn ensure_default_groups(store: &mut StoreData) {
                 entries: Vec::new(),
                 is_system,
                 is_default,
+                archived: false,
                 created_at: now,
                 updated_at: now,
             });
@@ -656,6 +659,15 @@ pub fn is_group_protected(store: &StoreData, group_id: &str) -> bool {
         .groups
         .iter()
         .any(|g| g.id == group_id && (g.is_system || g.is_default))
+}
+
+/// 归档分组 ID，供各日常入口一致过滤连接的实际分组归属。
+pub fn archived_group_ids(groups: &[Group]) -> HashSet<&str> {
+    groups
+        .iter()
+        .filter(|g| g.is_archived())
+        .map(|g| g.id.as_str())
+        .collect()
 }
 
 /// 将凭据 ID 添加到分组

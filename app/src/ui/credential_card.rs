@@ -63,9 +63,31 @@ pub fn login_disabled_hint(cred: &Credential) -> Option<String> {
     None
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum RowClick {
+    Select,
+    Toggle,
+    Range,
+    Login,
+}
+
+fn row_click(modifiers: Modifiers, click_count: usize) -> Option<RowClick> {
+    if modifiers.shift {
+        Some(RowClick::Range)
+    } else if modifiers.secondary() {
+        Some(RowClick::Toggle)
+    } else if modifiers.modified() {
+        None
+    } else if click_count == 2 {
+        Some(RowClick::Login)
+    } else {
+        Some(RowClick::Select)
+    }
+}
+
 /// 渲染单张凭据卡片
 ///
-/// - `ix`：在当前过滤列表中的序号（仅作 Shift 范围选择基准；
+/// - `ix`：在当前过滤列表中的序号（用于确定点击位置；
 ///   元素身份一律用 cred.id——列表可重排，索引 id 会让 hover/元素状态错位）
 /// - `compact`：紧凑模式（卡片高度 48px）
 /// - `just_copied`：刚复制密码成功（操作区显示绿色 ✓，1.5s 后由主页面清除）
@@ -179,17 +201,15 @@ pub fn render_card(
                 let Some(page) = weak.upgrade() else {
                     return;
                 };
-                let m = e.modifiers();
-                if e.click_count() == 2 && !m.secondary() && !m.shift {
-                    // 双击登录
-                    page.update(cx, |p, cx| p.open_or_login(cred_id.clone(), window, cx));
-                } else if m.secondary() {
-                    // Ctrl 点选
-                    page.update(cx, |p, cx| p.toggle_select(cred_id.clone(), ix, cx));
-                } else if m.shift {
-                    // Shift 范围选择
-                    page.update(cx, |p, cx| p.select_range(ix, cx));
-                }
+                let Some(action) = row_click(e.modifiers(), e.click_count()) else {
+                    return;
+                };
+                page.update(cx, |p, cx| match action {
+                    RowClick::Select => p.select_single(&cred_id, ix, cx),
+                    RowClick::Toggle => p.select_item(&cred_id, ix, None, cx),
+                    RowClick::Range => p.select_range(&cred_id, ix, cx),
+                    RowClick::Login => p.open_or_login(cred_id.clone(), window, cx),
+                });
             }
         })
         .context_menu({
@@ -301,13 +321,7 @@ pub fn render_card(
                                 cx.stop_propagation();
                                 if let Some(page) = weak.upgrade() {
                                     page.update(cx, |p, cx| {
-                                        if *checked {
-                                            p.selected.insert(id.clone());
-                                            p.last_selected_ix = Some(ix);
-                                        } else {
-                                            p.selected.remove(&id);
-                                        }
-                                        cx.notify();
+                                        p.select_item(&id, ix, Some(*checked), cx)
                                     });
                                 }
                             }
@@ -548,7 +562,22 @@ pub(super) fn system_avatar(
 
 #[cfg(test)]
 mod tests {
-    use super::{custom_icon_character, system_avatar_character, Credential};
+    use super::{custom_icon_character, row_click, system_avatar_character, Credential, RowClick};
+    use gpui_kit::Modifiers;
+
+    #[test]
+    fn row_click_prioritizes_shift_over_ctrl_and_double_click() {
+        assert_eq!(row_click(Modifiers::default(), 1), Some(RowClick::Select));
+        assert_eq!(row_click(Modifiers::default(), 2), Some(RowClick::Login));
+        let mut modifiers = Modifiers::secondary_key();
+        assert_eq!(row_click(modifiers, 1), Some(RowClick::Toggle));
+        assert_eq!(row_click(modifiers, 2), Some(RowClick::Toggle));
+        modifiers.shift = true;
+        assert_eq!(row_click(modifiers, 1), Some(RowClick::Range));
+        assert_eq!(row_click(modifiers, 2), Some(RowClick::Range));
+        assert_eq!(row_click(Modifiers::shift(), 1), Some(RowClick::Range));
+        assert_eq!(row_click(Modifiers::alt(), 2), None);
+    }
 
     #[test]
     fn system_avatar_character_uses_override_then_display_name() {

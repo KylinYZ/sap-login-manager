@@ -129,9 +129,11 @@ impl ScriptLibraryPanel {
     fn refresh_groups(&mut self, cx: &mut Context<Self>) {
         let (mut groups, creds, has_ungrouped) = {
             let s = AppState::global(cx).store.lock();
+            let archived_ids = super::cred_filter::archived_group_ids(&s.groups);
             let groups: Vec<GroupLite> = s
                 .groups
                 .iter()
+                .filter(|g| !archived_ids.contains(g.id.as_str()))
                 .map(|g| GroupLite {
                     id: g.id.clone(),
                     name: g.group_name.clone(),
@@ -140,6 +142,7 @@ impl ScriptLibraryPanel {
             let creds: Vec<CredLite> = s
                 .credentials
                 .iter()
+                .filter(|c| !super::cred_filter::is_archived_connection(c, &archived_ids))
                 .map(|c| CredLite {
                     id: c.id.clone(),
                     label: cred_label(c),
@@ -415,13 +418,30 @@ impl ScriptLibraryPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let disabled_hint = {
+        let (archived, disabled_hint) = {
             let s = AppState::global(cx).store.lock();
-            s.credentials
-                .iter()
-                .find(|c| c.id == cred_id)
-                .and_then(credential_card::login_disabled_hint)
+            let cred = s.credentials.iter().find(|c| c.id == cred_id);
+            (
+                cred.is_some_and(|c| {
+                    super::cred_filter::is_archived_connection(
+                        c,
+                        &super::cred_filter::archived_group_ids(&s.groups),
+                    )
+                }),
+                cred.and_then(credential_card::login_disabled_hint),
+            )
         };
+        if archived {
+            self.refresh_current(cx);
+            super::show_operation_error(
+                window,
+                cx,
+                t("登录失败"),
+                t("该连接所在分组已归档。").into(),
+                t("请在「分组管理」恢复分组后再登录。"),
+            );
+            return;
+        }
         if let Some(hint) = disabled_hint {
             window.push_notification(hint, cx);
             return;
@@ -460,9 +480,13 @@ impl ScriptLibraryPanel {
                         },
                         cx,
                     ),
-                    Err(e) => {
-                        window.push_notification(tf("脚本执行失败：{e}", &[&e.to_string()]), cx)
-                    }
+                    Err(e) => super::show_operation_error(
+                        window,
+                        cx,
+                        t("运行脚本"),
+                        tf("脚本执行失败：{e}", &[&e.to_string()]),
+                        t("请根据提示排除问题后重试。"),
+                    ),
                 }
                 this.refresh_current(cx);
             });

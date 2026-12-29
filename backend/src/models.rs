@@ -139,10 +139,19 @@ pub struct Group {
     /// 默认分组，SAP 配置导入的目标分组，不可删除
     #[serde(default)]
     pub is_default: bool,
+    /// 本机归档状态，归档时保留分组及其连接归属。
+    #[serde(default)]
+    pub archived: bool,
     #[serde(default = "default_datetime")]
     pub created_at: DateTime<Utc>,
     #[serde(default = "default_datetime")]
     pub updated_at: DateTime<Utc>,
+}
+
+impl Group {
+    pub fn is_archived(&self) -> bool {
+        self.archived && !self.is_system && !self.is_default
+    }
 }
 
 /// SAP Landscape 连接条目

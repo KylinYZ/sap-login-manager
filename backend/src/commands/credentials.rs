@@ -80,6 +80,7 @@ fn add_credential_internal(
     if landscape {
         super::sap::validate_landscape_draft(&credential, &guard.credentials)?;
     }
+    reject_archived_group(&guard, credential.group_id.as_deref())?;
     let mut s = guard.clone(); // 工作副本：持久化成功后才提交，避免内存/磁盘分叉
 
     // 写入前校验主密码：改密后会话仍持旧密码时，新凭据会用旧密钥加密，
@@ -135,6 +136,9 @@ pub fn update_credential(
 
     // 获取旧分组 ID
     let old_group_id = s.credentials[idx].group_id.clone();
+    if old_group_id != credential.group_id {
+        reject_archived_group(&s, credential.group_id.as_deref())?;
+    }
 
     if !credential.password.is_empty() {
         // 只有真正重新加密时才需要验密（留空保持原密码的路径不派生新密钥）
@@ -302,6 +306,41 @@ fn resolve_group_id(store: &StoreData, credential: &Credential) -> Option<String
 
 // === Groups ===
 
+fn is_archived_group(store: &StoreData, group_id: Option<&str>) -> bool {
+    group_id.is_some_and(|id| store.groups.iter().any(|g| g.id == id && g.is_archived()))
+}
+
+pub(super) fn reject_archived_group(store: &StoreData, group_id: Option<&str>) -> CmdResult<()> {
+    if is_archived_group(store, group_id) {
+        return Err(CommandError::InvalidInput(
+            "目标分组已归档，请先恢复分组或选择其他分组。".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn login_credential<'a>(store: &'a StoreData, id: &str) -> CmdResult<&'a Credential> {
+    let credential = store
+        .credentials
+        .iter()
+        .find(|c| c.id == id)
+        .ok_or_else(|| CommandError::NotFound {
+            entity: "凭据",
+            id: id.to_string(),
+        })?;
+    if is_archived_group(store, credential.group_id.as_deref()) {
+        return Err(CommandError::InvalidInput(
+            "该连接所在分组已归档。请在「分组管理」恢复分组后再登录。".into(),
+        ));
+    }
+    Ok(credential)
+}
+
+pub(super) fn check_login_credential(store: &Mutex<StoreData>, id: &str) -> CmdResult<()> {
+    let s = store.lock().map_err(poisoned)?;
+    login_credential(&s, id).map(|_| ())
+}
+
 pub fn get_groups(store: &Mutex<StoreData>) -> CmdResult<Vec<Group>> {
     let s = store.lock().map_err(poisoned)?;
     Ok(s.groups.clone())
@@ -314,6 +353,7 @@ pub fn add_group(store: &Mutex<StoreData>, mut group: Group) -> CmdResult<Group>
     group.id = Uuid::new_v4().to_string();
     group.is_system = false;
     group.is_default = false;
+    group.archived = false;
     group.created_at = Utc::now();
     group.updated_at = Utc::now();
     s.groups.push(group.clone());
@@ -340,6 +380,9 @@ pub fn update_group(store: &Mutex<StoreData>, mut group: Group) -> CmdResult<Gro
         return Err(CommandError::Other("系统分组不可修改".to_string()));
     }
 
+    group.archived = s.groups[idx].archived;
+    group.is_system = s.groups[idx].is_system;
+    group.is_default = s.groups[idx].is_default;
     group.updated_at = Utc::now();
     s.groups[idx] = group.clone();
     storage::save_store(&s)?;
@@ -373,6 +416,45 @@ pub fn rename_group(store: &Mutex<StoreData>, group_id: String, new_name: String
     Ok(())
 }
 
+/// 仅更改本机分组状态，凭据及分组成员随原库保留。
+pub fn set_group_archived(store: &Mutex<StoreData>, group_id: &str, archived: bool) -> CmdResult<()> {
+    let mut guard = store.lock().map_err(poisoned)?;
+    set_group_archived_with(&mut guard, group_id, archived, storage::save_store)
+}
+
+fn set_group_archived_with(
+    store: &mut StoreData,
+    group_id: &str,
+    archived: bool,
+    persist: impl FnOnce(&StoreData) -> Result<(), storage::StorageError>,
+) -> CmdResult<()> {
+    let index = store
+        .groups
+        .iter()
+        .position(|g| g.id == group_id)
+        .ok_or_else(|| CommandError::NotFound {
+            entity: "分组",
+            id: group_id.to_string(),
+        })?;
+    let group = &store.groups[index];
+    if group.is_system || group.is_default {
+        return Err(CommandError::InvalidInput("系统分组和内置默认分组无法归档。".into()));
+    }
+    if archived && store.settings.default_group == group_id {
+        return Err(CommandError::InvalidInput("请先取消该分组的启动默认设置。".into()));
+    }
+    if group.archived == archived {
+        return Ok(());
+    }
+
+    let mut working = store.clone();
+    working.groups[index].archived = archived;
+    working.groups[index].updated_at = Utc::now();
+    persist(&working)?;
+    *store = working;
+    Ok(())
+}
+
 /// 批量移动凭据到指定分组
 pub fn batch_move_to_group(
     store: &Mutex<StoreData>,
@@ -384,6 +466,7 @@ pub fn batch_move_to_group(
     if !guard.groups.iter().any(|g| g.id == group_id) {
         return Err(CommandError::Other("目标分组不存在".to_string()));
     }
+    reject_archived_group(&guard, Some(&group_id))?;
     let mut s = guard.clone(); // 工作副本：持久化成功后才提交
 
     let mut moved = 0;
@@ -622,6 +705,7 @@ pub fn move_credential_to_group(
     if !guard.groups.iter().any(|g| g.id == group_id) {
         return Err(CommandError::Other("目标分组不存在".to_string()));
     }
+    reject_archived_group(&guard, Some(&group_id))?;
     let mut s = guard.clone(); // 工作副本：持久化成功后才提交
 
     // 从所有分组中移除该凭据
@@ -925,7 +1009,12 @@ pub fn batch_login(
             bound_sap_gui_path: cred.sap_gui_path.clone(),
         };
 
-        match crate::sap_automation::login_to_sap(&params) {
+        // 每条启动前重新核对归属，覆盖等待间隔中已经归档或移动的连接。
+        let attempt = check_login_credential(store, &cred.id).and_then(|()| {
+            crate::sap_automation::login_to_sap(&params)
+                .map_err(|e| CommandError::External(e.to_string()))
+        });
+        match attempt {
             Ok(()) => {
                 launched_ids.push(cred.id.clone());
             }
@@ -948,6 +1037,58 @@ pub fn batch_login(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_updates_only_group_status_after_persisting() {
+        let mut store = storage::create_empty_store();
+        store.groups.push(
+            serde_json::from_value(serde_json::json!({
+                "id": "custom",
+                "group_name": "Custom",
+                "entries": ["entry"]
+            }))
+            .unwrap(),
+        );
+        store.credentials.push(Credential {
+            id: "entry".into(),
+            group_id: Some("custom".into()),
+            is_favorite: true,
+            ..Default::default()
+        });
+        let original = serde_json::to_value(&store).unwrap();
+        assert!(set_group_archived_with(&mut store, "custom", true, |_| {
+            Err(storage::StorageError::WritesBlockedAfterInitFailure)
+        })
+        .is_err());
+        assert_eq!(serde_json::to_value(&store).unwrap(), original);
+
+        set_group_archived_with(&mut store, "custom", true, |working| {
+            assert!(storage::archived_group_ids(&working.groups).contains("custom"));
+            Ok(())
+        })
+        .unwrap();
+        assert!(login_credential(&store, "entry").is_err());
+        assert_eq!(serde_json::to_value(&store).unwrap()["credentials"], original["credentials"]);
+        assert_eq!(store.groups.last().unwrap().entries, ["entry"]);
+        set_group_archived_with(&mut store, "custom", false, |_| Ok(())).unwrap();
+        assert!(login_credential(&store, "entry").unwrap().is_favorite);
+    }
+
+    #[test]
+    fn archive_rejects_protected_and_startup_default_groups_before_persisting() {
+        let mut store = storage::create_empty_store();
+        store.groups.push(
+            serde_json::from_value(serde_json::json!({"id": "custom"})).unwrap(),
+        );
+        store.settings.default_group = "custom".into();
+        for id in ["group-default", "group-test", "custom"] {
+            assert!(set_group_archived_with(&mut store, id, true, |_| {
+                panic!("protected group must not be persisted");
+            })
+            .is_err());
+        }
+        assert!(storage::archived_group_ids(&store.groups).is_empty());
+    }
 
     /// 回归 v4 Must #1：编辑保存不得丢失表单不管理的字段
     #[test]

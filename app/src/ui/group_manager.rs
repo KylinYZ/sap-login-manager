@@ -1,7 +1,5 @@
-//! 分组管理面板 + 子弹窗：新建 / 重命名 / 删除 / 管理列表
+//! 分组管理面板及新建、重命名、归档和删除弹窗。
 //!
-//! 对应 Tauri 版 GroupManagerModal / CreateGroupModal / RenameGroupModal + 删除弹窗（move/delete 两模式）。
-//! 后端命令已就绪：add_group / rename_group / delete_group_with_options。
 //! 所有操作成功后通过 weak_main 刷新 MainPage 列表。
 
 use super::i18n::{t, tf};
@@ -41,7 +39,13 @@ fn set_default_group(gid: &str, window: &mut Window, cx: &mut App) {
             gid.to_string()
         };
     }) {
-        window.push_notification(tf("保存设置失败：{e}", &[&e.to_string()]), cx);
+        super::show_operation_error(
+            window,
+            cx,
+            t("保存设置失败"),
+            e.to_string(),
+            t("请根据提示排除问题后重试。"),
+        );
         return;
     }
     // GroupManagerPage 每次渲染从 store 读取，刷新窗口即可更新勾选状态
@@ -50,14 +54,14 @@ fn set_default_group(gid: &str, window: &mut Window, cx: &mut App) {
 
 /// 分组管理面板（替代弹窗，作为右侧主界面面板显示）
 ///
-/// 两个分区：系统分组（只读：不可重命名/删除，仅可设默认）+ 自定义分组；
-/// 分区头可点击折叠/展开。
+/// 系统分组、自定义分组及已归档分组支持折叠。
 pub struct GroupManagerPage {
     weak_main: WeakEntity<MainPage>,
     /// 系统分组分区折叠状态
     collapsed_system: bool,
     /// 自定义分组分区折叠状态
     collapsed_custom: bool,
+    collapsed_archived: bool,
     /// 整页滚动 handle（滚动条 overlay 读取位置用）
     scroll: ScrollHandle,
 }
@@ -72,6 +76,7 @@ impl GroupManagerPage {
             weak_main,
             collapsed_system: false,
             collapsed_custom: false,
+            collapsed_archived: false,
             scroll: ScrollHandle::new(),
         }
     }
@@ -133,27 +138,34 @@ impl Render for GroupManagerPage {
                     (Vec::new(), Some(e.to_string()))
                 }
             };
-        let (system_groups, custom_groups, default_group_id): (Vec<Group>, Vec<Group>, String) = {
+        let (system_groups, custom_groups, archived_groups, default_group_id) = {
             let s = store.lock();
+            let (system_groups, custom_groups): (Vec<_>, Vec<_>) = s
+                .groups
+                .iter()
+                .cloned()
+                .partition(|g| g.is_system || g.is_default);
+            let (archived_groups, custom_groups): (Vec<_>, Vec<_>) =
+                custom_groups.into_iter().partition(Group::is_archived);
             (
-                s.groups
-                    .iter()
-                    .filter(|g| g.is_system || g.is_default)
-                    .cloned()
-                    .collect(),
-                s.groups
-                    .iter()
-                    .filter(|g| !g.is_system && !g.is_default)
-                    .cloned()
-                    .collect(),
+                system_groups,
+                custom_groups,
+                archived_groups,
                 s.settings.default_group.clone(),
             )
         };
+        let archived_ids = sap_backend::storage::archived_group_ids(&archived_groups);
         // 计数：系统分组按 environment 匹配；自定义分组按 group_id（系统分组 entries 为空，
         // 不能用 g.entries.len()）
         let group_count = |g: &Group| -> usize {
             if let Some(env) = super::main_page::system_group_env(&g.id) {
-                credentials.iter().filter(|c| c.environment == env).count()
+                credentials
+                    .iter()
+                    .filter(|c| {
+                        c.environment == env
+                            && !c.group_id.as_deref().is_some_and(|id| archived_ids.contains(id))
+                    })
+                    .count()
             } else {
                 credentials
                     .iter()
@@ -164,6 +176,7 @@ impl Render for GroupManagerPage {
 
         let collapsed_system = self.collapsed_system;
         let collapsed_custom = self.collapsed_custom;
+        let collapsed_archived = self.collapsed_archived;
 
         // 根：锚定面板容器 + 整页滚动（分组多时不撑爆面板）+ 滚动条指示
         // 滚动条姿势与凭据列表一致（2026-10-05）：挂不滚动的锚容器，
@@ -214,9 +227,10 @@ impl Render for GroupManagerPage {
                                 group_count(g),
                                 None,
                                 None,
-                                Box::new(move |_, _, cx| {
+                                None,
+                                Some(Box::new(move |_, _, cx| {
                                     super::request_drill_to_group(gid.clone(), cx)
-                                }),
+                                })),
                                 cx.theme().secondary,
                                 cx.theme().muted_foreground,
                                 cx.theme().primary,
@@ -310,24 +324,96 @@ impl Render for GroupManagerPage {
                                                 );
                                             })
                                     }),
-                                    {
+                                    Some({
+                                        let group_id = g.id.clone();
+                                        let name = g.group_name.clone();
+                                        Button::new(format!("gm-archive-{}", g.id))
+                                            .ghost()
+                                            .small()
+                                            .label(t("归档"))
+                                            .tooltip(if is_default {
+                                                t("请先取消该分组的启动默认设置。")
+                                            } else {
+                                                t("归档分组")
+                                            })
+                                            .on_click(move |_, window, cx| {
+                                                if is_default {
+                                                    super::show_operation_error(
+                                                        window,
+                                                        cx,
+                                                        t("归档失败"),
+                                                        t("该分组是启动默认分组。").into(),
+                                                        t("请先取消该分组的启动默认设置。"),
+                                                    );
+                                                    return;
+                                                }
+                                                open_archive_group_dialog(
+                                                    weak_page.clone(),
+                                                    group_id.clone(),
+                                                    name.clone(),
+                                                    count,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })
+                                    }),
+                                    Some({
                                         let gid = g.id.clone();
                                         Box::new(move |_, _, cx| {
                                             super::request_drill_to_group(gid.clone(), cx)
                                         })
-                                    },
+                                    }),
                                     cx.theme().secondary,
                                     cx.theme().muted_foreground,
                                     cx.theme().primary,
                                 )
                             }))
                         }
+                    })
+                    .when(!archived_groups.is_empty(), |col| {
+                        col.child(self.render_section_header(
+                            "gm-sec-archived",
+                            tf("已归档（{}）", &[&archived_groups.len().to_string()]),
+                            collapsed_archived,
+                            None,
+                            cx.listener(|this, _, _, cx| {
+                                this.collapsed_archived = !this.collapsed_archived;
+                                cx.notify();
+                            }),
+                            cx,
+                        ))
+                        .when(!collapsed_archived, |col| {
+                            col.children(archived_groups.iter().map(|g| {
+                                let group_id = g.id.clone();
+                                let weak = weak.clone();
+                                group_row(
+                                    g,
+                                    false,
+                                    group_count(g),
+                                    None,
+                                    None,
+                                    Some(
+                                        Button::new(format!("gm-restore-{}", g.id))
+                                            .ghost()
+                                            .small()
+                                            .label(t("恢复"))
+                                            .on_click(move |_, window, cx| {
+                                                change_archive_state(&weak, &group_id, false, window, cx);
+                                            }),
+                                    ),
+                                    None,
+                                    cx.theme().secondary,
+                                    cx.theme().muted_foreground,
+                                    cx.theme().primary,
+                                )
+                            }))
+                        })
                     }),
             )
     }
 }
 
-/// 分组行：图标 + 名称 + 计数 + `[默认]` + 可选 `[重命名][删除]` + 穿透 chevron
+/// 分组行展示名称、连接数和可用操作。
 ///
 /// v1.5.3 二级穿透：整行可点击（on_open），点击后关闭面板并在主列表
 /// 筛选到该分组（系统分组按环境映射 / 自定义分组按 group_id / 收藏）。
@@ -345,12 +431,14 @@ fn group_row(
     count: usize,
     rename_btn: Option<Button>,
     delete_btn: Option<Button>,
-    on_open: RowOpenFn,
+    archive_btn: Option<Button>,
+    on_open: Option<RowOpenFn>,
     hover_bg: gpui_kit::Hsla,
     muted: gpui_kit::Hsla,
     primary: gpui_kit::Hsla,
 ) -> impl IntoElement + use<> {
     let gid = g.id.clone();
+    let can_open = on_open.is_some();
     h_flex()
         .id(format!("gm-row-{gid}"))
         .items_center()
@@ -359,9 +447,11 @@ fn group_row(
         .pr_2()
         .py(px(6.))
         .rounded(px(super::tokens::R_ICON_BOX))
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover_bg))
-        .on_click(on_open)
+        .when_some(on_open, |row, on_open| {
+            row.cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(on_open)
+        })
         .child(
             h_flex()
                 .items_center()
@@ -392,7 +482,8 @@ fn group_row(
             h_flex()
                 .items_center()
                 .gap_1()
-                .child({
+                .flex_none()
+                .when(can_open, |actions| actions.child({
                     // 默认分组勾选：已默认 → 主色高亮，点击取消
                     let btn = Button::new(format!("gm-default-{gid}"))
                         .ghost()
@@ -412,17 +503,100 @@ fn group_row(
                     btn.on_click(move |_, window, cx| {
                         set_default_group(&gid, window, cx);
                     })
-                })
+                }))
                 .children(rename_btn)
+                .children(archive_btn)
                 .children(delete_btn)
                 // 穿透提示（v1.5.3）：行尾 chevron 表达「可点入」
-                .child(
+                .when(can_open, |actions| actions.child(
                     Icon::new(IconName::ChevronRight)
                         .size_3()
                         .flex_none()
                         .text_color(muted),
-                ),
+                )),
         )
+}
+
+fn change_archive_state(
+    weak_main: &WeakEntity<MainPage>,
+    group_id: &str,
+    archived: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let store = AppState::global(cx).store.clone();
+    match cred_cmd::set_group_archived(&store, group_id, archived) {
+        Ok(()) => {
+            if archived {
+                window.close_dialog(cx);
+            }
+            super::quick_login::close_on_lock(cx);
+            refresh_main(weak_main, cx);
+            window.refresh();
+            window.push_notification(
+                if archived { t("分组已归档") } else { t("分组已恢复") },
+                cx,
+            );
+        }
+        Err(error) => super::show_operation_error(
+            window,
+            cx,
+            if archived { t("归档失败") } else { t("恢复失败") },
+            error.to_string(),
+            t("请根据提示排除问题后重试。"),
+        ),
+    }
+}
+
+fn open_archive_group_dialog(
+    weak_main: WeakEntity<MainPage>,
+    group_id: String,
+    group_name: String,
+    connection_count: usize,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.open_dialog(cx, move |dialog, _, _| {
+        let weak = weak_main.clone();
+        let group_id = group_id.clone();
+        let summary = tf(
+            "归档分组「{name}」及其中的 {count} 个连接？",
+            &[&group_name, &connection_count.to_string()],
+        );
+        dialog
+            .title(t("归档分组"))
+            .min_w(px(360.))
+            .content(move |content, _, cx| {
+                content.child(
+                    v_flex()
+                        .gap_2()
+                        .child(div().child(summary.clone()))
+                        .child(div().text_color(cx.theme().muted_foreground).child(t(
+                            "归档后，这些连接会从完全模式、精简模式、快速登录、命令面板、收藏和最近登录中收起。可在「分组管理」恢复。",
+                        ))),
+                )
+            })
+            .footer(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("gm-archive-cancel")
+                            .ghost()
+                            .label(t("取消"))
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("gm-archive-confirm")
+                            .primary()
+                            .label(t("归档"))
+                            .on_click(move |_, window, cx| {
+                                change_archive_state(&weak, &group_id, true, window, cx);
+                            }),
+                    ),
+            )
+    });
 }
 
 /// 新建/重命名分组表单（弹窗内容的独立视图）：
@@ -457,6 +631,7 @@ impl GroupNameForm {
                     entries: vec![],
                     is_system: false,
                     is_default: false,
+                    archived: false,
                     created_at: Utc::now(),
                     updated_at: Utc::now(),
                 },
