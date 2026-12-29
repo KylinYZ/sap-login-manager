@@ -79,6 +79,7 @@ pub(super) fn show_missing(window: &mut Window, cx: &mut App) {
         dialog
             .title(t("未检测到 SAP GUI"))
             .min_w(px(340.))
+            .on_ok(|_, _, _| false)
             .content(move |content, _, _| {
                 let url = url.clone();
                 content.child(
@@ -233,5 +234,7 @@ mod tests {
         });
         #[cfg(debug_assertions)]
         assert!(visual.debug_bounds("sap-gui-download-offer").is_some());
+        visual.simulate_keystrokes("enter");
+        visual.update(|window, cx| assert!(window.has_active_dialog(cx)));
     }
 }

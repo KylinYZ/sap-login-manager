@@ -521,17 +521,10 @@ pub fn import_sap_connections(
     let mut guard = store.lock().map_err(poisoned)?;
     let mut s = guard.clone(); // 工作副本：持久化成功后才提交，避免内存/磁盘分叉
 
-    let default_group_id =
-        storage::get_default_group_id(&s).ok_or_else(|| CommandError::NotFound {
-            entity: "默认分组",
-            id: "group-default".to_string(),
-        })?;
-
     let mut result = LandscapeImportResult::default();
     let now = Utc::now();
 
-    // 按 workspace_name 缓存已创建的分组 ID
-    let mut group_cache: std::collections::HashMap<String, String> =
+    let mut group_cache: std::collections::HashMap<String, Option<String>> =
         std::collections::HashMap::new();
 
     for conn in connections {
@@ -550,58 +543,30 @@ pub fn import_sap_connections(
             }
         }
 
-        // 确定目标分组：有 workspace_name 则创建/复用自建分组，否则用默认分组
-        let group_id = if let Some(ws_name) = &conn.workspace_name {
-            if ws_name.is_empty() || ws_name == "未分组" {
-                default_group_id.clone()
-            } else {
-                // 查找缓存
-                if let Some(gid) = group_cache.get(ws_name) {
-                    gid.clone()
-                } else {
-                    // 复用活动分组。只有已归档的同名分组时，导入到内置默认分组。
-                    let existing = s
-                        .groups
-                        .iter()
-                        .filter(|g| g.group_name == *ws_name && !g.is_system && !g.is_default)
-                        .min_by_key(|g| g.is_archived());
-                    let gid = if let Some(group) = existing {
-                        if group.is_archived() {
-                            default_group_id.clone()
-                        } else {
-                            group.id.clone()
-                        }
-                    } else {
-                        // 创建新分组
-                        let new_group = crate::models::Group {
-                            id: Uuid::new_v4().to_string(),
-                            group_name: ws_name.clone(),
-                            entries: Vec::new(),
-                            is_system: false,
-                            is_default: false,
-                            archived: false,
-                            created_at: now,
-                            updated_at: now,
-                        };
-                        let new_id = new_group.id.clone();
-                        s.groups.push(new_group);
-                        new_id
-                    };
-                    group_cache.insert(ws_name.clone(), gid.clone());
-                    gid
+        let group_id = conn.workspace_name.as_deref()
+            .filter(|name| !name.is_empty() && *name != "未分组")
+            .and_then(|name| group_cache.entry(name.to_owned()).or_insert_with(|| {
+                let existing = s.groups.iter()
+                    .filter(|g| g.group_name == name && g.is_business_group())
+                    .min_by_key(|g| g.is_archived());
+                if let Some(group) = existing {
+                    return (!group.is_archived()).then(|| group.id.clone());
                 }
-            }
-        } else {
-            default_group_id.clone()
-        };
+                let id = Uuid::new_v4().to_string();
+                s.groups.push(crate::models::Group {
+                    id: id.clone(), group_name: name.to_owned(), entries: Vec::new(),
+                    is_system: false, is_default: false, archived: false,
+                    created_at: now, updated_at: now,
+                });
+                Some(id)
+            }).clone());
 
         let mut cred = landscape_draft(&conn);
         cred.id = Uuid::new_v4().to_string();
-        cred.group_id = Some(group_id.clone());
-
-        // 将凭据 ID 加入目标分组
-        storage::add_credential_to_group(&mut s, &cred.id, &group_id)
-            .map_err(CommandError::from)?;
+        if let Some(group_id) = &group_id {
+            storage::add_credential_to_group(&mut s, &cred.id, group_id)?;
+        }
+        cred.group_id = group_id;
 
         s.credentials.push(cred);
         result.added += 1;

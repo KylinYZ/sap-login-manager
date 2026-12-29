@@ -181,7 +181,6 @@ fn prepare_import(
             "请补齐所选连接的系统、集团、账号和语言。".into(),
         ));
     }
-    let default_group = crate::storage::get_default_group_id(store);
     let mut result = ShortcutImportResult::default();
     for source in candidates {
         if store
@@ -213,14 +212,10 @@ fn prepare_import(
             snc_enabled: source.snc_enabled,
             snc_name: source.snc_name,
             snc_qop: source.snc_qop,
-            group_id: default_group.clone(),
             created_at: now,
             updated_at: now,
             ..Credential::default()
         };
-        if let Some(group_id) = &default_group {
-            crate::storage::add_credential_to_group(store, &entry.id, group_id)?;
-        }
         store.credentials.push(entry);
         result.added += 1;
     }

@@ -80,13 +80,28 @@ fn utf8_len(b: u8) -> usize {
 /// 英文翻译表：中文原文 → 英文
 fn en_lookup(key: &'static str) -> &'static str {
     match key {
+        "显示密码" => "Show password",
+        "隐藏密码" => "Hide password",
+        "显示历史密码" => "Show previous password",
+        "隐藏历史密码" => "Hide previous password",
+        "生成密码" => "Generate password",
+        "无法生成密码" => "Could Not Generate Password",
+        "无法查看密码" => "Could Not View Password",
+        "长度" => "Length",
+        "特殊字符" => "Symbols",
+        "密码长度必须介于 8 到 40 位。" => "Use a length between 8 and 40 characters.",
+        "请修改长度后重试。" => "Change the length and try again.",
+        "请重新打开编辑连接后重试。" => "Reopen the connection editor and try again.",
+        "请先在 SAP 更换密码，成功后再保存到管理器。" => "Change the password in SAP before saving it here.",
+        "上次更换时间 {time}" => "Last changed {time}",
+        "历史密码" => "Password history",
+        "暂无历史密码" => "No previous passwords",
+        "替换于 {time}" => "Replaced {time}",
+        "未知" => "Unknown",
         "本机默认" => "Local default",
         "单独指定" => "Explicit binding",
-        "双击系统登录" => "Double-click a system to sign in",
-        "在精简模式显示 {name}" => "Show {name} in simple mode",
         "选择 {name}" => "Select {name}",
         "全选当前列表" => "Select all visible connections",
-        "精简显示" => "Show in simple",
         "集团 / 账号" => "Client / account",
         "业务系统" => "Business system",
         "搜索系统、集团或账号" => "Search system, client or account",
@@ -148,11 +163,9 @@ fn en_lookup(key: &'static str) -> &'static str {
         "待补全" => "Incomplete",
         "补全" => "Complete",
         "编辑登录信息" => "Edit sign-in details",
-        "设置精简显示失败" => "Could not change simple mode visibility",
-        "在精简模式隐藏" => "Hide in simple mode",
-        "在精简模式显示" => "Show in simple mode",
-        "选择要显示的连接" => "Choose which connections to show",
-        "精简模式没有可见连接" => "No connections are shown in simple mode",
+        "设置快速登录显示失败" => "Could not change Quick Login visibility",
+        "在快速登录中隐藏" => "Hide in Quick Login",
+        "在快速登录中显示" => "Show in Quick Login",
         "备份与恢复" => "Backup and Restore",
         "导入个人备份" => "Import Personal Backup",
         "添加连接" => "Add Connection",
@@ -168,10 +181,7 @@ fn en_lookup(key: &'static str) -> &'static str {
         "连接清单地址有未保存的修改。" => "The connection list address has unsaved changes.",
         "请先保存地址，再检查更新。" => "Save the address before checking for updates.",
         "切换模式失败" => "Could not switch modes",
-        "切换精简模式" => "Switch to simple mode",
-        "切换完全模式" => "Switch to full mode",
-        "精简模式" => "Simple mode",
-        "完全模式" => "Full mode",
+        "管理连接" => "Manage Connections",
         "可读取本机 SAP Logon、导入连接配置文件，或手动添加。" => {
             "Find a connection in SAP Logon, import a connection file, or add one manually."
         }
@@ -229,7 +239,6 @@ fn en_lookup(key: &'static str) -> &'static str {
         // === 面板标题 ===
         "新增凭据" => "New Credential",
         "编辑凭据" => "Edit Credential",
-        "分组管理" => "Group Manager",
         "返回主界面" => "Back to Main",
         "返回主界面 (Esc)" => "Back to Main (Esc)",
 
@@ -237,7 +246,6 @@ fn en_lookup(key: &'static str) -> &'static str {
         "分组筛选" => "Group Filter",
         "系统 / 默认分组" => "System / Default Groups",
         "自定义分组" => "Custom Groups",
-        "管理分组…" => "Manage Groups…",
         "排序方式" => "Sort By",
         "默认（置顶恒定最前）" => "Default (pinned first)",
         "常用" => "Frequent",
@@ -340,11 +348,13 @@ fn en_lookup(key: &'static str) -> &'static str {
         "新建分组" => "New Group",
         "重命名分组" => "Rename Group",
         "删除分组" => "Delete Group",
+        "删除分组失败" => "Failed to delete group",
         "设为默认分组" => "Set as Default",
         "归档" => "Archive",
         "归档分组" => "Archive Group",
         "恢复" => "Restore",
         "已归档（{}）" => "Archived ({})",
+        "查看已归档分组" => "View archived groups",
         "分组已归档" => "Group archived",
         "分组已恢复" => "Group restored",
         "归档失败" => "Archive failed",
@@ -354,15 +364,15 @@ fn en_lookup(key: &'static str) -> &'static str {
         "归档分组「{name}」及其中的 {count} 个连接？" => {
             "Archive group “{name}” and its {count} connections?"
         }
-        "归档后，这些连接会从完全模式、精简模式、快速登录、收藏和最近登录中收起。可在「分组管理」恢复。" => {
-            "These connections will be hidden from Full Mode, Compact Mode, Quick Login, Favorites, and Recent Logins. You can restore the group in Group Management."
+        "归档后，这些连接会从连接管理、快速登录、收藏和最近登录中收起。可在侧边栏的「已归档」恢复。" => {
+            "These connections will be hidden from Connection Management, Quick Login, Favorites, and Recent Logins. Restore the group under Archived in the sidebar."
         }
-        "所有连接均已归档，可在「分组管理」恢复。" => {
-            "All connections are archived. You can restore them in Group Management."
+        "所有连接均已归档，可在侧边栏的「已归档」恢复。" => {
+            "All connections are archived. Restore groups under Archived in the sidebar."
         }
         "该连接所在分组已归档。" => "This connection belongs to an archived group.",
-        "请在「分组管理」恢复分组后再登录。" => {
-            "Restore the group in Group Management before logging in."
+        "请在侧边栏的「已归档」恢复分组后再登录。" => {
+            "Restore the group under Archived in the sidebar before logging in."
         }
         "取消默认（启动时打开全部分组）" => "Unset default (open All on start)",
         "项" => "items",
@@ -720,6 +730,26 @@ fn en_lookup(key: &'static str) -> &'static str {
         "快速登录" => "Quick Login",
         "登录 Windows 后自动启动 SAP 登录管理器" => "Launch SAP Login Manager when you sign in to Windows",
         "全部连接" => "All connections",
+        "全部分组" => "All groups",
+        "{n} 条连接" => "{n} connections",
+        "业务分组" => "Groups",
+        "调整分组顺序失败" => "Could not reorder groups",
+        "已更新分组顺序" => "Group order updated",
+        "撤销排序失败" => "Could not undo reorder",
+        "没有符合筛选条件的连接" => "No connections match the filters",
+        "所属分组" => "Group",
+        "展开分组" => "Show groups",
+        "收起分组" => "Hide groups",
+        "移至分组" => "Move to group",
+        "移动连接失败" => "Could not move connection",
+        "撤销移动失败" => "Could not undo move",
+        "已将 {n} 条连接移至「{group}」" => "Moved {n} connection(s) to {group}",
+        "请确认连接和目标分组仍可用后重试。" => "Check that the connection and target group are still available, then try again.",
+        "分组名称（如：A 事业部）" => "Group name (e.g. Division A)",
+        "保存分组失败" => "Could not save group",
+        "填写分组名称后重新保存。" => "Enter a group name and try again.",
+        "移至未分组（保留 {count} 项凭据）" => "Move to Ungrouped (keep {count} connections)",
+        "分组已删除，连接已移至未分组" => "Group deleted. Connections moved to Ungrouped.",
         "连接列表" => "Connections",
         "全部环境" => "All environments",
         "账号 / 集团" => "Account / Client",
@@ -727,7 +757,7 @@ fn en_lookup(key: &'static str) -> &'static str {
         "无法打开快速登录" => "Could Not Open Quick Login",
         "请稍后再试。" => "Try again in a moment.",
         "暂无可显示的连接" => "No connections to show",
-        "请在主界面添加连接或开启连接的精简显示。" => "Add a connection or show it in compact mode from the main window.",
+        "请在连接管理中添加连接，或将已有连接设为在快速登录中显示。" => "Add a connection in Manage Connections, or set an existing connection to show in Quick Login.",
         "双击或按 Enter 登录" => "Double-click or press Enter to sign in",
         "{n} 个连接" => "{n} connections",
         "当前不可用" => "Unavailable",

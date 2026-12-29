@@ -1,4 +1,4 @@
-//! 独立的快捷登录窗口，用于搜索、选择和登录连接。
+//! 主窗口和临时弹窗共用的快速登录界面。
 
 use std::{cmp::Reverse, collections::HashSet, sync::Mutex};
 
@@ -26,6 +26,11 @@ use super::{
 
 #[derive(Default)]
 struct QuickLoginWindow(Option<WindowHandle<Root>>);
+
+#[cfg(all(test, debug_assertions))]
+pub(super) fn popup_is_open(cx: &App) -> bool {
+    cx.try_global::<QuickLoginWindow>().and_then(|popup| popup.0).is_some()
+}
 impl Global for QuickLoginWindow {}
 
 const ROW_HEIGHT: f32 = 51.;
@@ -34,7 +39,7 @@ const SEARCH_HEIGHT: f32 = 48.;
 const FOOTER_HEIGHT: f32 = 36.;
 const LIST_PADDING: f32 = 8.;
 
-fn popup_size(count: usize) -> Size<Pixels> {
+pub(crate) fn popup_size(count: usize) -> Size<Pixels> {
     let chrome = HEADER_HEIGHT + SEARCH_HEIGHT + FOOTER_HEIGHT + 2. * LIST_PADDING + 2.;
     let height = chrome + ROW_HEIGHT * count.clamp(2, 6) as f32;
     size(px(455.), px(height))
@@ -101,9 +106,8 @@ fn load_connections(store: &Mutex<StoreData>) -> Result<Vec<Connection>, String>
                     item.client.clone(),
                     item.username.clone(),
                 ],
-                group_name: item.group_id.as_deref()
-                    .and_then(|id| store.groups.iter().find(|group| group.id == id))
-                    .map(super::cred_filter::group_display_name)
+                group_name: sap_backend::storage::business_group(&store.groups, item.group_id.as_deref())
+                    .map(|group| group.group_name.clone())
                     .unwrap_or_default(),
                 description: item.description.clone(),
                 needs_info: credential_card::login_disabled_hint(item).is_some(),
@@ -225,7 +229,14 @@ fn matching_connections(connections: &[Connection], terms: &[Vec<char>]) -> Vec<
     scored.into_iter().map(|(index, _)| index).collect()
 }
 
-struct QuickLogin {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Placement {
+    Workspace,
+    Popup,
+}
+
+pub(super) struct QuickLogin {
+    placement: Placement,
     page: WeakEntity<MainPage>,
     connections: Vec<Connection>,
     search_input: Entity<InputState>,
@@ -273,7 +284,7 @@ pub(crate) fn open(page: WeakEntity<MainPage>, main: &mut Window, cx: &mut App) 
         ..Default::default()
     };
     match cx.open_window(options, move |window, cx| {
-        let view = cx.new(|cx| QuickLogin::new(page, connections, window, cx));
+        let view = cx.new(|cx| QuickLogin::new(page, connections, Placement::Popup, window, cx));
         cx.new(|cx| Root::new(view, window, cx))
     }) {
         Ok(handle) => cx.set_global(QuickLoginWindow(Some(handle))),
@@ -281,7 +292,7 @@ pub(crate) fn open(page: WeakEntity<MainPage>, main: &mut Window, cx: &mut App) 
     }
 }
 
-fn show_open_error(window: &mut Window, cx: &mut App, message: String) {
+pub(super) fn show_open_error(window: &mut Window, cx: &mut App, message: String) {
     #[cfg(windows)]
     crate::native_integration::show_main_window(window);
     super::show_operation_error(
@@ -293,7 +304,7 @@ fn show_open_error(window: &mut Window, cx: &mut App, message: String) {
     );
 }
 
-pub(super) fn close_on_lock(cx: &mut App) {
+pub(super) fn close_popup(cx: &mut App) {
     let Some(handle) = cx
         .try_global::<QuickLoginWindow>()
         .and_then(|state| state.0)
@@ -305,15 +316,54 @@ pub(super) fn close_on_lock(cx: &mut App) {
 }
 
 impl QuickLogin {
+    pub(super) fn workspace(
+        page: WeakEntity<MainPage>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<Entity<Self>, String> {
+        let connections = load_connections(&AppState::global(cx).store)?;
+        Ok(cx.new(|cx| Self::new(page, connections, Placement::Workspace, window, cx)))
+    }
+
+    pub(super) fn search_focus(&self, cx: &App) -> FocusHandle {
+        self.search_input.read(cx).focus_handle(cx)
+    }
+
+    #[cfg(all(test, debug_assertions))]
+    pub(super) fn test_search(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_input.update(cx, |input, cx| input.set_value(query.to_owned(), window, cx));
+        self.update_matches(query, cx);
+    }
+
+    #[cfg(all(test, debug_assertions))]
+    pub(super) fn test_idle_with_search(&self, query: &str, cx: &App) -> bool {
+        !self.submitting && self.search_input.read(cx).value().as_str() == query
+    }
+
+    pub(super) fn connection_count(&self) -> usize {
+        self.connections.len()
+    }
+
+    pub(super) fn refresh_connections(&mut self, cx: &mut Context<Self>) {
+        if let Ok(connections) = load_connections(&AppState::global(cx).store) {
+            self.connections = connections;
+            let value = self.search_input.read(cx).value();
+            self.update_matches(value.as_str(), cx);
+        }
+    }
+
     fn new(
         page: WeakEntity<MainPage>,
         connections: Vec<Connection>,
+        placement: Placement,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(t("搜索系统、集团或账号")));
-        search_input.update(cx, |input, cx| input.focus(window, cx));
+        if placement == Placement::Popup {
+            search_input.update(cx, |input, cx| input.focus(window, cx));
+        }
         let search_subscription =
             cx.subscribe_in(&search_input, window, |this, input, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -322,13 +372,14 @@ impl QuickLogin {
                 }
             });
 
-        // Input 的导航 action 优先于祖先元素的按键回调，先在当前弹窗的焦点范围拦截。
+        // Input 的导航 action 优先于祖先元素的按键回调，先在当前快速登录视图的焦点范围拦截。
         let weak = cx.weak_entity();
-        let popup = window.window_handle().window_id();
+        let owner = window.window_handle().window_id();
         let key_interceptor = cx.intercept_keystrokes(move |event, window, cx| {
             let key = event.keystroke.key.as_str();
             let mods = event.keystroke.modifiers;
-            if window.window_handle().window_id() != popup
+            if window.window_handle().window_id() != owner
+                || (key == "escape" && placement != Placement::Popup)
                 || !matches!(key, "escape" | "enter" | "up" | "down")
                 || (mods.control || mods.alt || mods.platform || mods.shift)
                 || window.has_active_dialog(cx)
@@ -348,6 +399,7 @@ impl QuickLogin {
         });
 
         Self {
+            placement,
             page,
             matched: matching_connections(&connections, &[]),
             connections,
@@ -390,18 +442,24 @@ impl QuickLogin {
             return;
         };
         let Some(page) = self.page.upgrade() else {
-            window.remove_window();
+            if self.placement == Placement::Popup {
+                window.remove_window();
+            }
             return;
         };
         let id = self.connections[index].id.clone();
         let weak = cx.weak_entity();
+        let placement = self.placement;
         self.submitting = page.update(cx, |page, cx| {
             page.login_with_completion(id, window, cx, move |success, window, cx| {
-                if success {
+                if success && placement == Placement::Popup {
                     window.remove_window();
                 } else if let Some(view) = weak.upgrade() {
                     view.update(cx, |view, cx| {
                         view.submitting = false;
+                        if success {
+                            view.refresh_connections(cx);
+                        }
                         cx.notify();
                     });
                 }
@@ -421,7 +479,7 @@ impl QuickLogin {
 
     fn on_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         match key {
-            "escape" => window.remove_window(),
+            "escape" if self.placement == Placement::Popup => window.remove_window(),
             _ if self.submitting => return,
             "enter" => self.login(window, cx),
             "up" | "down" if !self.matched.is_empty() => {
@@ -847,6 +905,7 @@ mod tests {
                         description: String::new(),
                         needs_info: true,
                     }],
+                    super::Placement::Popup,
                     window,
                     cx,
                 )
@@ -917,7 +976,7 @@ impl Render for QuickLogin {
             .text_color(cx.theme().foreground)
             .border_1()
             .border_color(cx.theme().border)
-            .child(
+            .when(self.placement == Placement::Popup, |root| root.child(
                 h_flex()
                     .flex_none()
                     .px_4()
@@ -949,7 +1008,7 @@ impl Render for QuickLogin {
                                 }
                             })),
                     ),
-            )
+            ))
             .child(
                 h_flex().flex_none().h(px(SEARCH_HEIGHT)).px_4().child(
                     Input::new(&self.search_input)
@@ -982,7 +1041,7 @@ impl Render for QuickLogin {
                                     .child(if self.searching {
                                         t("试试更换或清空搜索关键词")
                                     } else {
-                                        t("请在主界面添加连接或开启连接的精简显示。")
+                                        t("请在连接管理中添加连接，或将已有连接设为在快速登录中显示。")
                                     }),
                             )
                     }),

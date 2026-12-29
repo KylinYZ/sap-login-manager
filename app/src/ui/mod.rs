@@ -9,7 +9,7 @@ pub mod group_manager;
 pub mod i18n;
 pub mod main_page;
 mod panels;
-mod quick_login;
+pub(crate) mod quick_login;
 pub mod sap_import;
 #[cfg(windows)]
 mod sap_gui_download;
@@ -61,8 +61,6 @@ actions!(
         ExportCredentials,
         /// 打开 SAP 配置导入
         ImportFromSap,
-        /// 打开分组管理
-        OpenGroupManager,
         /// 锁定应用
         LockApp,
         /// 关于
@@ -73,41 +71,6 @@ actions!(
         OpenScriptLibrary
     ]
 );
-
-/// 从任意子视图打开分组管理面板
-///
-/// 不用 dispatch_action：action 沿焦点链冒泡，窗口无焦点时会被静默丢弃
-/// （表现为点「管理分组」没反应）。改为经 AppState 的根视图弱引用直接调用。
-pub(crate) fn request_open_group_manager(window: &mut Window, cx: &mut App) {
-    if let Some(app) = AppState::global(cx)
-        .weak_app
-        .clone()
-        .and_then(|w| w.upgrade())
-    {
-        app.update(cx, |app, cx| {
-            app.open_group_manager(&OpenGroupManager, window, cx)
-        });
-    }
-}
-
-/// 分组管理穿透（v1.5.3）：关闭面板并让主列表筛选到指定分组
-///
-/// 与 request_open_group_manager 同款路径：不走 dispatch_action（窗口无
-/// 焦点时 action 会被静默丢弃），经 AppState 弱引用直接调根视图。
-pub(crate) fn request_drill_to_group(group_id: String, cx: &mut App) {
-    if let Some(app) = AppState::global(cx)
-        .weak_app
-        .clone()
-        .and_then(|w| w.upgrade())
-    {
-        app.update(cx, |app, cx| {
-            app.close_panel_impl(cx);
-            if let Some(page) = app.main_page.clone() {
-                page.update(cx, |page, cx| page.drill_to_group(group_id, cx));
-            }
-        });
-    }
-}
 
 /// 语言切换后重烘焙构造期写入的静态文案（v1.5.5）
 ///
@@ -215,6 +178,7 @@ pub struct SapApp {
     unlock_page: Entity<unlock_page::UnlockPage>,
     /// 主界面（解锁后创建）
     main_page: Option<Entity<main_page::MainPage>>,
+    quick_workspace: Option<Entity<quick_login::QuickLogin>>,
     /// 主界面搜索框句柄：全局快捷搜索使用同一 `Entity<InputState>`（搜索框上移自绘标题栏；
     /// 解锁成功创建 MainPage 后由 search_input_handle() 交出）
     search_input: Option<Entity<InputState>>,
@@ -222,7 +186,7 @@ pub struct SapApp {
     active_panel: Option<AnyView>,
     /// 面板标题（用于面板标题栏）
     panel_title: Option<String>,
-    /// 面板种类（活动栏按钮激活高亮用："add"/"groups"/"import"/"export"/"settings"/"about"）
+    /// 面板种类（活动栏按钮激活高亮用："add"/"import"/"export"/"settings"/"about"）
     panel_kind: Option<&'static str>,
     /// 系统深浅色变化订阅（theme=system 时跟随系统切换，需保活防取消）
     _appearance_sub: Subscription,
@@ -288,6 +252,7 @@ impl SapApp {
             master_password: None,
             unlock_page,
             main_page: None,
+            quick_workspace: None,
             search_input: None,
             active_panel: None,
             panel_title: None,
@@ -315,6 +280,12 @@ impl SapApp {
         AppState::global_mut(cx).main_page = Some(page.downgrade());
         self.search_input = Some(page.read(cx).search_input_handle());
         self._main_observer = Some(cx.observe(&page, |_, _, cx| cx.notify()));
+        if AppState::global(cx).store.lock().settings.view_mode == ViewMode::QuickLogin {
+            match quick_login::QuickLogin::workspace(page.downgrade(), window, cx) {
+                Ok(view) => self.quick_workspace = Some(view),
+                Err(error) => quick_login::show_open_error(window, cx, error),
+            }
+        }
         self.main_page = Some(page);
         #[cfg(windows)]
         if !crate::preview_mode() && !cfg!(test) {
@@ -394,6 +365,7 @@ impl SapApp {
         // SecretString Drop 时自动把缓冲区覆写为 0（显式置 None 触发）
         self.master_password = None;
         self.main_page = None;
+        self.quick_workspace = None;
         self._main_observer = None;
         #[cfg(windows)]
         {
@@ -409,7 +381,7 @@ impl SapApp {
         self.panel_kind = None;
         self.search_input = None;
         AppState::global_mut(cx).main_page = None;
-        quick_login::close_on_lock(cx);
+        quick_login::close_popup(cx);
 
         let weak_app = cx.entity().downgrade();
         self.unlock_page = cx.new(|cx| unlock_page::UnlockPage::new(false, weak_app, window, cx));
@@ -472,7 +444,7 @@ impl SapApp {
     fn render_title_bar(&self, window: &Window, cx: &Context<Self>, panel_title: Option<String>) -> AnyElement {
         let roomy = window.viewport_size().width >= px(740.);
         let has_panel = panel_title.is_some();
-        let mode = self.main_page.as_ref().map_or(ViewMode::Full, |page| page.read(cx).view_mode());
+        let quick_workspace = self.quick_workspace.is_some();
         h_flex()
             .flex_none()
             .h(px(52.))
@@ -509,14 +481,12 @@ impl SapApp {
                             .truncate()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_size(px(tokens::TS_LG))
-                            .child(panel_title.unwrap_or_else(|| t("SAP 登录管理器").into())),
+                            .child(panel_title.unwrap_or_else(|| {
+                                if quick_workspace { t("快速登录") } else { t("SAP 登录管理器") }.into()
+                            })),
                     ),
             )
-            .when(!has_panel && self.main_page.is_some(), |row| {
-                let (next, label, icon) = match mode {
-                    ViewMode::Full => (ViewMode::Simple, t("精简模式"), IconName::List),
-                    ViewMode::Simple => (ViewMode::Full, t("完全模式"), IconName::LayoutGrid),
-                };
+            .when(!has_panel && self.main_page.is_some() && !quick_workspace, |row| {
                 row.child(
                     Button::new("title-quick-login")
                         .debug_selector(|| "title-quick-login".into())
@@ -527,7 +497,7 @@ impl SapApp {
                         .accessibility_label(t("快速登录"))
                         .when(roomy, |button| button.label(t("快速登录")))
                         .on_click(cx.listener(|app, _, window, cx| {
-                            app.open_quick_login(&OpenQuickLogin, window, cx);
+                            app.set_mode(ViewMode::QuickLogin, window, cx);
                         })),
                 )
                 .child(
@@ -541,20 +511,22 @@ impl SapApp {
                             app.open_settings(&OpenSettings, window, cx);
                         })),
                 )
-                .child(
-                    Button::new("switch-mode")
+                .child(self.workspace_menu(cx))
+            })
+            .when(!has_panel && quick_workspace, |row| {
+                row.child(
+                    Button::new("title-manage-connections")
+                        .debug_selector(|| "title-manage-connections".into())
                         .small()
                         .ghost()
-                        .icon(icon)
-                        .tooltip(label)
-                        .when(roomy, |button| button.label(label))
-                        .on_click(
-                            cx.listener(move |app, _, window, cx| app.set_mode(next, window, cx)),
-                        ),
+                        .icon(IconName::LayoutGrid)
+                        .label(t("管理连接"))
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            app.set_mode(ViewMode::Full, window, cx);
+                        })),
                 )
-                .child(self.workspace_menu(mode, cx))
             })
-            .when(self.show_connection_update(has_panel), |row| {
+            .when(!quick_workspace && self.show_connection_update(has_panel), |row| {
                 row.child(
                     Button::new("title-connection-update")
                         .ghost()
@@ -743,21 +715,6 @@ impl SapApp {
         self.open_panel(t("导出凭据"), "export", panel.into(), window, cx);
     }
 
-    /// 打开分组管理面板
-    pub(crate) fn open_group_manager(
-        &mut self,
-        _: &OpenGroupManager,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(main_page) = self.main_page.clone() else {
-            return;
-        };
-        let main_page = main_page.downgrade();
-        let page = cx.new(|cx| group_manager::GroupManagerPage::new(main_page, window, cx));
-        self.open_panel(t("分组管理"), "groups", page.into(), window, cx);
-    }
-
     /// 打开脚本库面板（P4：SAP GUI 脚本管理——导入 .vbs / 运行 / 绑定凭据 / 会话感知执行）
     pub(crate) fn open_script_library(
         &mut self,
@@ -814,6 +771,12 @@ impl SapApp {
     }
 
     fn open_quick_login(&mut self, _: &OpenQuickLogin, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_panel.is_none() {
+            if let Some(view) = self.quick_workspace.as_ref() {
+                view.read(cx).search_focus(cx).focus(window, cx);
+                return;
+            }
+        }
         if let Some(page) = self.main_page.as_ref() {
             quick_login::open(page.downgrade(), window, cx);
         }
@@ -891,6 +854,9 @@ impl SapApp {
         self.active_panel = None;
         self.panel_title = None;
         self.panel_kind = None;
+        if let Some(view) = &self.quick_workspace {
+            view.update(cx, |view, cx| view.refresh_connections(cx));
+        }
         cx.notify();
     }
 
@@ -918,7 +884,7 @@ impl SapApp {
         let (Some(page), Some(search)) = (self.main_page.clone(), self.search_input.clone()) else {
             return;
         };
-        if self.active_panel.is_some() || self.main_page.as_ref().is_some_and(|page| page.read(cx).view_mode() != ViewMode::Full) {
+        if self.active_panel.is_some() || self.quick_workspace.is_some() {
             return;
         }
         let mods = &event.keystroke.modifiers;
@@ -1033,9 +999,21 @@ impl SapApp {
 
     fn set_mode(&mut self, mode: ViewMode, window: &mut Window, cx: &mut Context<Self>) {
         let store = AppState::global(cx).store.clone();
-        if store.lock().settings.view_mode == mode {
+        let Some(main) = self.main_page.as_ref() else { return };
+        if (mode == ViewMode::QuickLogin) == self.quick_workspace.is_some() {
             return;
         }
+        let workspace = if mode == ViewMode::QuickLogin {
+            match quick_login::QuickLogin::workspace(main.downgrade(), window, cx) {
+                Ok(view) => Some(view),
+                Err(error) => {
+                    quick_login::show_open_error(window, cx, error);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         if let Err(error) = sap_backend::commands::settings::update_settings(&store, |settings| {
             settings.view_mode = mode;
         }) {
@@ -1048,14 +1026,13 @@ impl SapApp {
             );
             return;
         }
-        if let Some(main) = self.main_page.as_ref() {
-            main.update(cx, |page, cx| page.refresh(cx));
-            main.focus_handle(cx).focus(window, cx);
-        }
+        self.quick_workspace = workspace;
+        self.workspace_visible = false;
+        quick_login::close_popup(cx);
         cx.notify();
     }
 
-    fn workspace_menu(&self, mode: ViewMode, cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn workspace_menu(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let app = cx.entity().downgrade();
         Button::new("workspace-more")
             .debug_selector(|| "workspace-more".into())
@@ -1093,7 +1070,7 @@ impl SapApp {
                             app.open_export(&ExportCredentials, window, cx)
                         }))
                     });
-                let menu = if FEATURE_SCRIPT_LIBRARY && mode == ViewMode::Full {
+                let menu = if FEATURE_SCRIPT_LIBRARY {
                     menu.item(app_item(&app, t("脚本库"), |app, window, cx| {
                         app.open_script_library(&OpenScriptLibrary, window, cx)
                     }))
@@ -1116,7 +1093,19 @@ impl SapApp {
 }
 
 #[cfg(windows)]
-pub(crate) use quick_login::open as open_quick_login;
+pub(crate) fn wake_quick_login(window: &mut Window, cx: &mut App) {
+    let app = AppState::global(cx).weak_app.as_ref().and_then(WeakEntity::upgrade);
+    if let Some(app) = app {
+        app.update(cx, |app, cx| {
+            if app.main_page.is_none() || (app.active_panel.is_none() && app.quick_workspace.is_some()) {
+                crate::native_integration::show_main_window(window);
+            }
+            app.open_quick_login(&OpenQuickLogin, window, cx);
+        });
+    } else {
+        crate::native_integration::show_main_window(window);
+    }
+}
 
 pub(super) fn request_discovery(window: &mut Window, cx: &mut App) {
     if let Some(app) = AppState::global(cx)
@@ -1127,16 +1116,6 @@ pub(super) fn request_discovery(window: &mut Window, cx: &mut App) {
         app.update(cx, |app, cx| {
             app.open_sap_import(&ImportFromSap, window, cx)
         });
-    }
-}
-
-pub(super) fn request_full_mode(window: &mut Window, cx: &mut App) {
-    if let Some(app) = AppState::global(cx)
-        .weak_app
-        .as_ref()
-        .and_then(WeakEntity::upgrade)
-    {
-        app.update(cx, |app, cx| app.set_mode(ViewMode::Full, window, cx));
     }
 }
 
@@ -1246,22 +1225,24 @@ impl Render for SapApp {
         let layout = match self.main_page.as_ref() {
             None => WindowLayout::Locked,
             Some(_) if self.active_panel.is_some() => WindowLayout::Panel,
-            Some(page) => {
-                let page = page.read(cx);
-                match page.view_mode() {
-                    ViewMode::Full => WindowLayout::Full,
-                    ViewMode::Simple => WindowLayout::Compact { visible: page.simple_visible_count() },
-                }
-            }
+            Some(_) => match self.quick_workspace.as_ref() {
+                Some(view) => WindowLayout::QuickLogin { visible: view.read(cx).connection_count() },
+                None => WindowLayout::Full,
+            },
         };
         window_state::update_layout(layout, window, cx);
 
         // 返回连接列表时恢复键盘导航。
         let workspace_visible = self.active_panel.is_none() && self.main_page.is_some();
         if workspace_visible && !self.workspace_visible {
-            if let Some(page) = &self.main_page {
-                let focus = page.focus_handle(cx);
-                window.defer(cx, move |window, cx| focus.focus(window, cx));
+            let focus = self.quick_workspace.as_ref().map(|view| view.read(cx).search_focus(cx))
+                .or_else(|| self.main_page.as_ref().map(|page| page.focus_handle(cx)));
+            if let Some(focus) = focus {
+                window.defer(cx, move |window, cx| {
+                    if !window.has_active_dialog(cx) {
+                        focus.focus(window, cx);
+                    }
+                });
             }
         }
         self.workspace_visible = workspace_visible;
@@ -1278,10 +1259,16 @@ impl Render for SapApp {
                     this.request_close_panel(window, cx);
                 } else if event.keystroke.modifiers.control
                     && (event.keystroke.key == "k"
-                        || (event.keystroke.key == "f" && this.active_panel.is_some()))
+                        || (event.keystroke.key == "f"
+                            && (this.active_panel.is_some() || this.quick_workspace.is_some())))
                 {
                     cx.stop_propagation();
                     this.open_quick_login(&OpenQuickLogin, window, cx);
+                } else if event.keystroke.modifiers.control && event.keystroke.key == "l"
+                    && this.quick_workspace.is_some() && this.active_panel.is_none()
+                {
+                    cx.stop_propagation();
+                    this.request_lock(window, cx);
                 } else {
                     this.type_to_search(event, window, cx);
                 }
@@ -1289,7 +1276,6 @@ impl Render for SapApp {
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::open_sap_import))
             .on_action(cx.listener(Self::open_export))
-            .on_action(cx.listener(Self::open_group_manager))
             .on_action(cx.listener(Self::lock_app_action))
             .on_action(cx.listener(Self::show_about))
             .on_action(cx.listener(Self::open_quick_login))
@@ -1297,7 +1283,9 @@ impl Render for SapApp {
             .bg(cx.theme().popover);
 
         if let Some(page) = self.main_page.clone() {
-            let view = self.active_panel.clone().unwrap_or_else(|| page.into());
+            let view = self.active_panel.clone()
+                .or_else(|| self.quick_workspace.clone().map(Into::into))
+                .unwrap_or_else(|| page.into());
             root.child(
                 v_flex()
                     .flex_1()
@@ -1407,13 +1395,102 @@ mod smoke_tests {
         });
     }
 
+    #[cfg(debug_assertions)]
+    #[test]
+    fn quick_login_switches_between_workspace_and_temporary_window() {
+        use gpui_kit::{Focusable as _, Modifiers};
+        use gpui_kit::component::WindowExt as _;
+        use sap_backend::models::Credential;
+
+        let mut cx = gpui_kit::TestAppContext::build(gpui_kit::TestDispatcher::new(0), None);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            AppState::init(cx);
+            let mut store = AppState::global(cx).store.lock();
+            store.settings.view_mode = super::ViewMode::Full;
+            store.settings.hidden_in_simple.clear();
+            store.credentials = vec![Credential {
+                id: "workspace-fixture".into(),
+                connection_id: "DEMO".into(),
+                display_name: Some("财务".into()),
+                client: "100".into(),
+                username: "DEMO_USER".into(),
+                language: "ZH".into(),
+                snc_enabled: true,
+                snc_sso: true,
+                ..Default::default()
+            }];
+        });
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let app = cx.new(|cx| SapApp::new(window, cx));
+            app.update(cx, |app, cx| {
+                app.unlock(super::MasterSecret::new("sample".into()), window, cx);
+            });
+            gpui_kit::component::Root::new(app, window, cx)
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let quick_login = cx.debug_bounds("title-quick-login").unwrap().center();
+        cx.simulate_click(quick_login, Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("quick-login-connection").is_some());
+        assert!(cx.debug_bounds("title-quick-login").is_none());
+
+        let (app, page, quick) = cx.update(|window, cx| {
+            let app = AppState::global(cx).weak_app.as_ref().unwrap().upgrade().unwrap();
+            let page = app.read(cx).main_page.clone().unwrap();
+            let quick = app.read(cx).quick_workspace.clone().unwrap();
+            assert!(quick.read(cx).search_focus(cx).is_focused(window));
+            app.read(cx).focus_handle(cx).focus(window, cx);
+            (app, page, quick)
+        });
+        cx.simulate_keystrokes("ctrl-k");
+        cx.update(|window, cx| {
+            assert!(quick.read(cx).search_focus(cx).is_focused(window));
+            assert!(!super::quick_login::popup_is_open(cx));
+            // Enter on a search match must use the workspace's login behavior.
+            quick.update(cx, |quick, cx| quick.test_search("财务", window, cx));
+            page.update(cx, |page, _| page.simulated_launch = Some(Ok(())));
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert_eq!(app.read(cx).quick_workspace.as_ref(), Some(&quick));
+            assert!(!window.has_active_dialog(cx));
+            assert!(page.read(cx).simulated_launch.is_none());
+            assert!(quick.read(cx).test_idle_with_search("财务", cx));
+            window.draw(cx).clear(cx);
+        });
+        let manage = cx.debug_bounds("title-manage-connections").unwrap().center();
+        cx.simulate_click(manage, Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("full-connection-row").is_some());
+        cx.simulate_keystrokes("ctrl-k");
+        cx.update(|_, cx| {
+            assert!(app.read(cx).quick_workspace.is_none());
+            assert!(super::quick_login::popup_is_open(cx));
+            super::quick_login::close_popup(cx);
+        });
+    }
+
     #[test]
     fn smoke_connection_list_and_editor_render() {
         let mut cx = gpui_kit::TestAppContext::build(gpui_kit::TestDispatcher::new(0), None);
         cx.update(|cx| {
             gpui_kit::init(cx);
             AppState::init(cx);
-            AppState::global(cx).store.lock().credentials = vec![sap_backend::models::Credential {
+            let mut store = AppState::global(cx).store.lock();
+            store.settings.default_group.clear();
+            store.settings.view_mode = super::ViewMode::QuickLogin;
+            for (id, name) in [("division-a", "A 事业部"), ("division-b", "B 事业部")] {
+                store.groups.push(sap_backend::models::Group {
+                    id: id.into(), group_name: name.into(), entries: vec![], is_system: false,
+                    is_default: false, archived: false, created_at: chrono::Utc::now(), updated_at: chrono::Utc::now(),
+                });
+            }
+            store.credentials = vec![sap_backend::models::Credential {
                 id: "sample-connection".into(),
                 display_name: Some("示例 SAP 开发系统 · 用于验证长连接名在窄窗口下的布局".into()),
                 connection_id: "DEMO DEV".into(),
@@ -1421,6 +1498,7 @@ mod smoke_tests {
                 client: "030".into(),
                 username: "DEMO_USER".into(),
                 environment: "development".into(),
+                group_id: Some("division-a".into()),
                 language: "ZH".into(),
                 ..Default::default()
             }];
@@ -1440,13 +1518,18 @@ mod smoke_tests {
         #[cfg(debug_assertions)]
         {
             let simple = cx
-                .debug_bounds("simple-connection-row")
-                .expect("simple row painted");
+                .debug_bounds("quick-login-connection")
+                .expect("quick login row painted");
             assert!(simple.size.width >= initial.width - gpui_kit::px(40.));
         }
 
         cx.update(|window, cx| {
-            AppState::global(cx).store.lock().settings.view_mode = super::ViewMode::Full;
+            let app = AppState::global(cx).weak_app.as_ref().unwrap().upgrade().unwrap();
+            app.update(cx, |app, cx| {
+                app.quick_workspace = None;
+                app.workspace_visible = false;
+                cx.notify();
+            });
             let page = AppState::global(cx)
                 .main_page
                 .as_ref()
@@ -1508,18 +1591,222 @@ mod smoke_tests {
                 assert!(actions.right() <= row.right());
                 assert!(actions.right() < px(width));
             }
+            let all = cx.debug_bounds("sidebar-all").unwrap();
+            let heading = cx.debug_bounds("business-groups-heading").unwrap();
+            let a = cx.debug_bounds("sidebar-division-a").unwrap();
+            assert!(heading.bottom() <= all.top());
+            assert!(all.bottom() <= a.top());
+            assert!(cx.debug_bounds("group-section-division-a").is_none());
+            let header = cx.debug_bounds("connection-table-header").unwrap();
+            let row = cx.debug_bounds("full-connection-row").unwrap();
+            assert_eq!(header.size.width, row.size.width);
+            assert!(cx.debug_bounds("connection-group-cell").is_some());
+            for selector in ["environment-filter-production", "environment-filter-test",
+                "environment-filter-development", "environment-filter-configuration", "environment-filter-uncategorized"] {
+                let tag = cx.debug_bounds(selector).unwrap();
+                assert!(tag.size.width > px(8.) && tag.size.height > px(8.));
+            }
             for (key, visible) in [
                 ("sidebar-favorites", false),
                 ("sidebar-all", true),
-                ("sidebar-production", false),
-                ("sidebar-production", true),
+                ("environment-filter-production", false),
+                ("sidebar-division-a", false),
+                ("sidebar-division-b", false),
+                ("environment-filter-all", false),
+                ("sidebar-division-a", true),
             ] {
                 let position = cx.debug_bounds(key).unwrap().center();
                 cx.simulate_click(position, gpui_kit::Modifiers::default());
                 cx.update(|window, cx| window.draw(cx).clear(cx));
                 assert_eq!(cx.debug_bounds("full-connection-row").is_some(), visible, "{key}");
             }
+            // 模拟首次拖动和目标在按下后归档，验证弹窗反馈以及归属未变化。
+            let grip = cx.debug_bounds("connection-drag-handle").unwrap().center();
+            let target = cx.debug_bounds("sidebar-division-b").unwrap().center();
+            let left = gpui_kit::MouseButton::Left;
+            let mods = gpui_kit::Modifiers::default();
+            cx.simulate_mouse_move(grip, None, mods);
+            cx.simulate_mouse_down(grip, left, mods);
+            cx.simulate_mouse_move(gpui_kit::point(grip.x + px(12.), grip.y), left, mods);
+            cx.update(|window, cx| {
+                assert!(cx.has_active_drag());
+                window.draw(cx).clear(cx);
+            });
+            cx.simulate_mouse_move(target, left, mods);
+            cx.update(|window, cx| {
+                let mut store = AppState::global(cx).store.lock();
+                store.groups.iter_mut().find(|group| group.id == "division-b").unwrap().archived = true;
+                drop(store);
+                window.draw(cx).clear(cx);
+            });
+            cx.simulate_mouse_up(target, left, mods);
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                use gpui_kit::component::WindowExt as _;
+                assert!(window.has_active_dialog(cx));
+                window.close_dialog(cx);
+                let store = AppState::global(cx).store.clone();
+                let mut store = store.lock();
+                assert_eq!(store.credentials[0].group_id.as_deref(), Some("division-a"));
+                store.groups.iter_mut().find(|group| group.id == "division-b").unwrap().archived = false;
+                drop(store);
+                let page = AppState::global(cx).main_page.as_ref().unwrap().upgrade().unwrap();
+                page.update(cx, |page, cx| page.refresh(cx));
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let grip = cx.debug_bounds("group-reorder-division-a").unwrap().center();
+            let target = cx.debug_bounds("sidebar-division-b").unwrap().center();
+            cx.simulate_mouse_move(grip, None, mods);
+            cx.simulate_mouse_down(grip, left, mods);
+            cx.simulate_mouse_move(gpui_kit::point(grip.x - px(12.), grip.y), left, mods);
+            cx.update(|window, cx| {
+                assert!(cx.has_active_drag());
+                window.draw(cx).clear(cx);
+            });
+            cx.simulate_mouse_move(target, left, mods);
+            cx.update(|window, cx| {
+                AppState::global(cx).store.lock().groups.iter_mut()
+                    .find(|g| g.id == "division-b").unwrap().archived = true;
+                window.draw(cx).clear(cx);
+            });
+            cx.simulate_mouse_up(target, left, mods);
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                use gpui_kit::component::WindowExt as _;
+                assert!(window.has_active_dialog(cx));
+                window.close_dialog(cx);
+                AppState::global(cx).store.lock().groups.iter_mut()
+                    .find(|g| g.id == "division-b").unwrap().archived = false;
+                let page = AppState::global(cx).main_page.as_ref().unwrap().upgrade().unwrap();
+                page.update(cx, |page, cx| page.refresh(cx));
+            });
+            cx.simulate_resize(size(px(430.), px(520.)));
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let toggle = cx.debug_bounds("toggle-group-sidebar").unwrap().center();
+            cx.simulate_click(toggle, gpui_kit::Modifiers::default());
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let group = cx.debug_bounds("sidebar-division-b").unwrap().center();
+            cx.simulate_click(group, gpui_kit::Modifiers::default());
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert!(cx.debug_bounds("connections-sidebar").is_none());
+            assert!(cx.debug_bounds("full-connection-row").is_none());
         }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn sidebar_group_menus_save_with_enter_and_keep_drag_reordering() {
+        use gpui_kit::component::WindowExt as _;
+        use gpui_kit::{Modifiers, MouseButton, point, px, size};
+
+        let mut cx = gpui_kit::TestAppContext::build(gpui_kit::TestDispatcher::new(0), None);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            AppState::init(cx);
+            let mut store = AppState::global(cx).store.lock();
+            store.credentials.clear();
+            store.groups.clear();
+            store.settings.view_mode = super::ViewMode::Full;
+            store.settings.default_group.clear();
+        });
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let app = cx.new(|cx| SapApp::new(window, cx));
+            app.update(cx, |app, cx| {
+                app.unlock(super::MasterSecret::new("sample".to_owned()), window, cx);
+            });
+            gpui_kit::component::Root::new(app, window, cx)
+        });
+        cx.simulate_resize(size(px(430.), px(520.)));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let mods = Modifiers::default();
+        let toggle = cx.debug_bounds("toggle-group-sidebar").unwrap().center();
+        cx.simulate_click(toggle, mods);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let all = cx.debug_bounds("sidebar-all").unwrap().center();
+        cx.simulate_mouse_move(all, None, mods);
+        cx.simulate_mouse_down(all, MouseButton::Right, mods);
+        cx.simulate_mouse_up(all, MouseButton::Right, mods);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_keystrokes("down enter");
+        cx.update(|window, cx| {
+            assert!(window.has_active_dialog(cx));
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, cx| {
+            assert!(AppState::global(cx).store.lock().groups.is_empty());
+            assert!(window.has_active_dialog(cx));
+            window.close_dialog(cx);
+            assert!(window.has_active_dialog(cx), "validation must keep the editor open");
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("d i v a enter");
+        let first_id = cx.update(|window, cx| {
+            assert!(!window.has_active_dialog(cx));
+            let store = AppState::global(cx).store.lock();
+            assert_eq!(store.groups.len(), 1);
+            assert_eq!(store.groups[0].group_name, "diva");
+            store.groups[0].id.clone()
+        });
+
+        cx.simulate_resize(size(px(900.), px(520.)));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let first_row = Box::leak(format!("sidebar-{first_id}").into_boxed_str());
+        let first = cx.debug_bounds(first_row).unwrap().center();
+        cx.simulate_mouse_move(first, None, mods);
+        cx.simulate_mouse_down(first, MouseButton::Right, mods);
+        cx.simulate_mouse_up(first, MouseButton::Right, mods);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_keystrokes("down enter");
+        cx.update(|window, cx| {
+            assert!(window.has_active_dialog(cx));
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("s a l e s enter");
+        cx.update(|window, cx| {
+            assert!(!window.has_active_dialog(cx));
+            assert_eq!(AppState::global(cx).store.lock().groups[0].group_name, "sales");
+            window.draw(cx).clear(cx);
+        });
+
+        let create = cx.debug_bounds("sidebar-new-group").unwrap().center();
+        cx.simulate_click(create, mods);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_keystrokes("d i v b enter");
+        let second_id = cx.update(|window, cx| {
+            let store = AppState::global(cx).store.lock();
+            assert_eq!(store.groups[1].group_name, "divb");
+            let id = store.groups[1].id.clone();
+            drop(store);
+            window.draw(cx).clear(cx);
+            id
+        });
+        let first_grip = Box::leak(format!("group-reorder-{first_id}").into_boxed_str());
+        let second_row = Box::leak(format!("sidebar-{second_id}").into_boxed_str());
+        let grip = cx.debug_bounds(first_grip).unwrap().center();
+        let second = cx.debug_bounds(second_row).unwrap();
+        let below_center = point(second.center().x, second.bottom() - px(5.));
+        let left = MouseButton::Left;
+        cx.simulate_mouse_move(grip, None, mods);
+        cx.simulate_mouse_down(grip, left, mods);
+        cx.simulate_mouse_move(point(grip.x - px(12.), grip.y), left, mods);
+        cx.update(|window, cx| {
+            assert!(cx.has_active_drag());
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_mouse_move(below_center, left, mods);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_mouse_up(below_center, left, mods);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(!window.has_active_dialog(cx));
+            let store = AppState::global(cx).store.lock();
+            assert_eq!(store.groups[0].id, second_id);
+            assert_eq!(store.groups[1].id, first_id);
+        });
     }
 
     /// 测试用空视图：仅用于给 active_panel 造一个真实存在的面板。

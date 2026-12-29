@@ -23,7 +23,6 @@ use gpui_kit::*;
 
 use crate::state::AppState;
 use crate::ui::i18n::{t, tf};
-use crate::ui::main_page::MainPage;
 use crate::ui::SapApp;
 use sap_backend::commands::settings as settings_cmd;
 
@@ -247,14 +246,6 @@ fn build_menu() -> Menu {
     menu
 }
 
-/// 当前主界面（锁定时为 None）
-fn main_page(cx: &App) -> Option<Entity<MainPage>> {
-    AppState::global(cx)
-        .main_page
-        .clone()
-        .and_then(|w| w.upgrade())
-}
-
 /// 取主窗口 HWND：经 gpui Window 的 HasWindowHandle 公开 API（Win32 变体）
 ///
 /// 注意：Window 有固有方法 window_handle() -> AnyWindowHandle（遮蔽 trait
@@ -374,12 +365,7 @@ fn handle_event(event: NativeEvent, window: &mut Window, cx: &mut App) -> bool {
                 .as_ref()
                 .and_then(NativeIntegration::active_wake_hotkey);
             if active == Some(id) {
-                // 解锁时仅打开快速登录窗口，锁定时唤回主窗口。
-                if let Some(page) = main_page(cx) {
-                    crate::ui::open_quick_login(page.downgrade(), window, cx);
-                } else {
-                    show_main_window(window);
-                }
+                crate::ui::wake_quick_login(window, cx);
             }
         }
         NativeEvent::Minimized => minimize_to_tray(window, cx),

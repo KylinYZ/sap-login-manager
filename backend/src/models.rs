@@ -28,6 +28,10 @@ pub struct Credential {
     pub password: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub encrypted_password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<PasswordRotation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_logins: Vec<SavedLogin>,
     #[serde(default)]
     pub language: String,
     /// 连接类型: "direct" | "load_balancing"
@@ -62,6 +66,9 @@ pub struct Credential {
     /// 挂载的脚本文件路径（登录后自动执行）；为空则不执行脚本
     #[serde(default)]
     pub script_path: Option<String>,
+    /// 本地脚本目录使用的原分组。空串代表未分组目录，None 沿用连接归属。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_storage_group: Option<String>,
     pub group_id: Option<String>,
     /// 环境类型: "production" | "test" | "development" | ""(未分类)
     #[serde(default)]
@@ -124,6 +131,88 @@ impl std::fmt::Debug for Credential {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PasswordRotation {
+    pub saved_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<PreviousPassword>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PreviousPassword {
+    pub encrypted: String,
+    pub replaced_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SavedLogin {
+    system_id: String,
+    client: String,
+    username: String,
+    pub encrypted: String,
+    pub rotation: Option<PasswordRotation>,
+}
+
+impl Credential {
+    pub fn matches_login_account(&self, system_id: &str, client: &str, username: &str) -> bool {
+        self.system_id.eq_ignore_ascii_case(system_id)
+            && self.client == client
+            && self.username.eq_ignore_ascii_case(username)
+    }
+
+    pub fn login_secrets_for(
+        &self,
+        system_id: &str,
+        client: &str,
+        username: &str,
+    ) -> (&str, Option<&PasswordRotation>) {
+        if self.matches_login_account(system_id, client, username) {
+            return (&self.encrypted_password, self.rotation.as_ref());
+        }
+        self.other_logins
+            .iter()
+            .find(|login| login.matches(system_id, client, username))
+            .map_or(("", None), |login| {
+                (login.encrypted.as_str(), login.rotation.as_ref())
+            })
+    }
+
+    /// Keeps each account's secrets attached to its original SAP system, client and username.
+    pub(crate) fn use_login_account(&mut self, system_id: &str, client: &str, username: &str) {
+        if !self.matches_login_account(system_id, client, username) {
+            let next = self
+                .other_logins
+                .iter()
+                .position(|login| login.matches(system_id, client, username))
+                .map(|index| self.other_logins.remove(index));
+            if !self.encrypted_password.is_empty() || self.rotation.is_some() {
+                self.other_logins.push(SavedLogin {
+                    system_id: self.system_id.clone(),
+                    client: self.client.clone(),
+                    username: self.username.clone(),
+                    encrypted: std::mem::take(&mut self.encrypted_password),
+                    rotation: self.rotation.take(),
+                });
+            }
+            if let Some(login) = next {
+                self.encrypted_password = login.encrypted;
+                self.rotation = login.rotation;
+            }
+        }
+        self.system_id = system_id.to_owned();
+        self.client = client.to_owned();
+        self.username = username.to_owned();
+    }
+}
+
+impl SavedLogin {
+    fn matches(&self, system_id: &str, client: &str, username: &str) -> bool {
+        self.system_id.eq_ignore_ascii_case(system_id)
+            && self.client == client
+            && self.username.eq_ignore_ascii_case(username)
+    }
+}
+
 /// 凭据组
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Group {
@@ -148,9 +237,31 @@ pub struct Group {
     pub updated_at: DateTime<Utc>,
 }
 
+impl Credential {
+    pub fn script_group_id(&self) -> Option<&str> {
+        self.script_storage_group
+            .as_deref()
+            .or(self.group_id.as_deref())
+            .filter(|id| !id.is_empty())
+    }
+
+    pub(crate) fn set_group_membership(&mut self, group_id: Option<String>) {
+        if self.group_id != group_id {
+            // 分组是连接的业务归属。已挂载的脚本路径及脚本目录继续使用原位置。
+            let script_group = self.script_group_id().unwrap_or_default().to_owned();
+            self.script_storage_group = Some(script_group);
+            self.group_id = group_id;
+        }
+    }
+}
+
 impl Group {
+    pub fn is_business_group(&self) -> bool {
+        !self.is_system && !self.is_default
+    }
+
     pub fn is_archived(&self) -> bool {
-        self.archived && !self.is_system && !self.is_default
+        self.archived && self.is_business_group()
     }
 }
 
@@ -195,8 +306,10 @@ pub struct SapConnection {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ViewMode {
+    // 沿用旧版的序列化值，升级后直接打开新的快速登录界面。
+    #[serde(rename = "simple")]
+    QuickLogin,
     #[default]
-    Simple,
     Full,
 }
 

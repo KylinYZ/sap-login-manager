@@ -62,39 +62,18 @@ pub(crate) fn system_group_env(group_id: &str) -> Option<&'static str> {
     }
 }
 
-/// 分组归属判定（唯一实现）：主列表 refilter 与环境 chip 计数共用，
-/// 防两处口径漂移（历史上的 chip 失效 bug 正源于此）。
-/// 虚拟分组：None=全部、favorites=收藏、recent=最近 N 天内登录过；
-/// 默认分组恒放行全部；系统分组按环境字段匹配；自定义分组按 group_id 归属。
 pub(crate) fn credential_in_group(
     c: &Credential,
     selected: Option<&str>,
-    default_group_id: Option<&str>,
+    groups: &[Group],
     recent_days: u32,
 ) -> bool {
     match selected {
         None => true,
         Some("favorites") => c.is_favorite,
         Some("recent") => within_recent_days(c, recent_days),
-        Some(gid) if Some(gid) == default_group_id => true,
-        Some(gid) => match system_group_env(gid) {
-            Some(env) => c.environment == env,
-            None => c.group_id.as_deref() == Some(gid),
-        },
-    }
-}
-
-/// 分组显示名：系统/默认分组按 ID 走 i18n（与 Tauri 版 group.name.* 一致）。
-/// 这五个分组的名称在存储层不可修改（受保护），ID 恒定，按 ID 映射不会
-/// 误伤用户自建分组；自定义分组直接用存储名。
-pub(crate) fn group_display_name(g: &Group) -> String {
-    match g.id.as_str() {
-        "group-default" => t("默认分组").to_string(),
-        "group-production" => t("生产环境").to_string(),
-        "group-test" => t("测试环境").to_string(),
-        "group-development" => t("开发环境").to_string(),
-        "group-configuration" => t("配置环境").to_string(),
-        _ => g.group_name.clone(),
+        Some("") => sap_backend::storage::business_group(groups, c.group_id.as_deref()).is_none(),
+        Some(gid) => c.group_id.as_deref() == Some(gid),
     }
 }
 
@@ -211,20 +190,6 @@ mod tests {
     }
 
     #[test]
-    fn group_display_name_maps_system_groups_by_id() {
-        // 系统分组的存储名被忽略，按 ID 走 i18n 映射（结果不同于存储名）
-        let prod = group("group-production", "sentinel");
-        assert_ne!(group_display_name(&prod), "sentinel");
-        assert!(!group_display_name(&prod).is_empty());
-        // 默认分组同理
-        let default = group("group-default", "sentinel");
-        assert_ne!(group_display_name(&default), "sentinel");
-        // 自定义分组直接使用存储名
-        let custom = group("group-my-own", "我的分组");
-        assert_eq!(group_display_name(&custom), "我的分组");
-    }
-
-    #[test]
     fn within_recent_days_filters_by_login_time() {
         // 1 天前登录 → 30 天窗口内
         assert!(within_recent_days(&cred_with("production", Some(1)), 30));
@@ -255,42 +220,21 @@ mod tests {
         }
     }
 
-    /// 回归 v4 Consider #21：分组口径的唯一实现必须被直接钉住
     #[test]
-    fn credential_in_group_covers_all_branches() {
-        let c = Credential {
-            is_favorite: true,
-            environment: "production".to_string(),
-            group_id: Some("group-custom".to_string()),
-            ..Default::default()
-        };
-        assert!(credential_in_group(&c, None, None, 30), "全部");
-        assert!(credential_in_group(&c, Some("favorites"), None, 30), "收藏");
-        assert!(!credential_in_group(
-            &Credential {
-                is_favorite: false,
-                ..Default::default()
-            },
-            Some("favorites"),
-            None,
-            30
-        ));
-        assert!(
-            credential_in_group(&c, Some("group-default"), Some("group-default"), 30),
-            "默认分组恒放行"
-        );
-        assert!(
-            credential_in_group(&c, Some("group-custom"), None, 30),
-            "自定义分组"
-        );
-        assert!(!credential_in_group(&c, Some("group-other"), None, 30));
-        let recent = Credential {
-            last_login_at: Some(chrono::Utc::now()),
-            ..Default::default()
-        };
-        assert!(
-            credential_in_group(&recent, Some("recent"), None, 30),
-            "最近登录"
-        );
+    fn business_groups_keep_legacy_ungrouped_connections_visible() {
+        let mut custom = group("custom", "A 事业部");
+        custom.is_system = false;
+        let groups = [custom, group("group-default", "默认"), group("group-test", "测试")];
+        let mut c = cred_with("production", Some(1));
+        c.is_favorite = true;
+        c.group_id = Some("custom".into());
+        for view in [None, Some("favorites"), Some("recent"), Some("custom")] {
+            assert!(credential_in_group(&c, view, &groups, 30));
+        }
+        assert!(!credential_in_group(&c, Some(""), &groups, 30));
+        for old_id in [None, Some(""), Some("group-default"), Some("group-test"), Some("missing")] {
+            c.group_id = old_id.map(str::to_owned);
+            assert!(credential_in_group(&c, Some(""), &groups, 30));
+        }
     }
 }

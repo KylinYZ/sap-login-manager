@@ -133,7 +133,7 @@ impl ScriptLibraryPanel {
             let groups: Vec<GroupLite> = s
                 .groups
                 .iter()
-                .filter(|g| !archived_ids.contains(g.id.as_str()))
+                .filter(|g| g.is_business_group() && !g.is_archived())
                 .map(|g| GroupLite {
                     id: g.id.clone(),
                     name: g.group_name.clone(),
@@ -147,7 +147,8 @@ impl ScriptLibraryPanel {
                     id: c.id.clone(),
                     label: cred_label(c),
                     environment: c.environment.clone(),
-                    group_id: c.group_id.clone().unwrap_or_default(),
+                    group_id: sap_backend::storage::business_group(&s.groups, c.group_id.as_deref())
+                        .map_or_else(String::new, |group| group.id.clone()),
                     client: c.client.clone(),
                     username: c.username.clone(),
                     language: c.language.clone(),
@@ -168,8 +169,7 @@ impl ScriptLibraryPanel {
         }
         self.groups = groups;
         self.creds = creds;
-        // 脚本目录自愈迁移：凭据换分组后目录跟随；同时把历史 bug 按
-        // connection_id 落盘的孤儿目录归属回正确凭据（不迁移旧版单层结构）
+        // 修复历史脚本目录时按实际存储分组定位，业务归属独立展示。
         {
             let s = AppState::global(cx).store.lock();
             let entries: Vec<script_store::CredDirInfo> = s
@@ -177,7 +177,7 @@ impl ScriptLibraryPanel {
                 .iter()
                 .map(|c| script_store::CredDirInfo {
                     id: c.id.clone(),
-                    group_id: c.group_id.clone(),
+                    group_id: c.script_group_id().map(str::to_owned),
                     connection_id: c.connection_id.clone(),
                     script_path: c.script_path.clone(),
                 })
@@ -269,7 +269,7 @@ impl ScriptLibraryPanel {
             match s.credentials.iter().find(|c| c.id == cred_id) {
                 Some(c) => (
                     c.connection_id.clone(),
-                    c.group_id.clone().unwrap_or_default(),
+                    c.script_group_id().unwrap_or_default().to_owned(),
                 ),
                 None => return,
             }
@@ -438,7 +438,7 @@ impl ScriptLibraryPanel {
                 cx,
                 t("登录失败"),
                 t("该连接所在分组已归档。").into(),
-                t("请在「分组管理」恢复分组后再登录。"),
+                t("请在侧边栏的「已归档」恢复分组后再登录。"),
             );
             return;
         }
@@ -1150,7 +1150,7 @@ fn load_scripts_for(cred_id: &str, cx: &Context<ScriptLibraryPanel>) -> Vec<Scri
         let s = AppState::global(cx).store.lock();
         match s.credentials.iter().find(|c| c.id == cred_id) {
             Some(c) => (
-                c.group_id.clone().unwrap_or_default(),
+                c.script_group_id().unwrap_or_default().to_owned(),
                 c.script_path.clone().unwrap_or_default(),
             ),
             None => return Vec::new(),

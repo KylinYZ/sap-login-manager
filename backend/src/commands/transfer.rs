@@ -41,6 +41,8 @@ pub fn export_credentials(
             decrypt_export_password(&cred.encrypted_password, &key, enc_ver, &cred.connection_id)?;
         // 导出后清除加密密码（导入时会重新加密）
         cred.encrypted_password.zeroize();
+        cred.rotation = None;
+        cred.other_logins.clear();
     }
 
     // v5 Consider #27：整包明文用 Zeroizing 持有，`?` 早退路径同样自动清零
@@ -162,6 +164,8 @@ pub fn import_credentials(
         ensure_import_password(&cred)?;
         // A transferred backup cannot choose which local executable receives credentials.
         cred.sap_gui_path = None;
+        cred.rotation = None;
+        cred.other_logins.clear();
         // 外来密文由源库密钥加密，目标库主密码解不开，统一丢弃
         cred.encrypted_password = String::new();
         if !cred.password.is_empty() {
@@ -174,20 +178,11 @@ pub fn import_credentials(
         }
         cred.created_at = Utc::now();
         cred.updated_at = Utc::now();
-        // 指定的分组在目标库不存在时回退默认分组，
-        // 避免悬挂 group_id 使凭据在 UI 分组筛选中不可见；
-        // 源库同名分组已复用目标库 id 时，经 remap 还原归属
-        cred.group_id = match cred.group_id.as_deref() {
-            Some(gid) if !gid.is_empty() => {
-                let mapped = group_remap.get(gid).map(String::as_str).unwrap_or(gid);
-                if s.groups.iter().any(|g| g.id == mapped) {
-                    Some(mapped.to_string())
-                } else {
-                    storage::get_default_group_id(&s)
-                }
-            }
-            _ => storage::get_default_group_id(&s),
-        };
+        // 恢复业务分组归属。旧环境组和失效归属按未分组导入。
+        let mapped = cred.group_id.as_deref()
+            .map(|id| group_remap.get(id).map(String::as_str).unwrap_or(id));
+        let target = storage::business_group(&s.groups, mapped).map(|group| group.id.clone());
+        cred.set_group_membership(target);
         // v4 Should #5：备份可能携带与目标库相同的 id（改过连接名后从旧备份恢复），
         // 只按 connection_id 查重会产生重复主键
         if s.credentials.iter().any(|c| c.id == cred.id) {
@@ -262,15 +257,6 @@ pub fn import_bat_credentials(
             continue;
         }
 
-        // 密码加密要在可变借用前完成（encrypt 需要 &StoreData）
-        let enc = if d.password.is_empty() {
-            None
-        } else if s.encryption_version >= 1 {
-            Some(crypto::encrypt_gcm(&d.password, &import_key)?)
-        } else {
-            Some(crypto::encrypt_legacy_cbc(&d.password, &import_key)?)
-        };
-
         let idx = s.credentials.iter().position(|c| {
             c.system_id.eq_ignore_ascii_case(&d.system_id)
                 && c.client == d.client
@@ -337,9 +323,12 @@ pub fn import_bat_credentials(
             if let Some(n) = new_conn {
                 cred.connection_id = n;
             }
-            if let Some(enc) = enc {
-                cred.encrypted_password = enc;
-            }
+            super::credentials::replace_login_secret(
+                cred,
+                &d.password,
+                &import_key,
+                s.encryption_version,
+            )?;
             cred.updated_at = Utc::now();
             result.updated += 1;
         } else {
@@ -361,7 +350,7 @@ pub fn import_bat_credentials(
             } else {
                 None
             };
-            let cred = Credential {
+            let mut cred = Credential {
                 id: Uuid::new_v4().to_string(),
                 connection_id,
                 system_id: d.system_id.clone(),
@@ -381,12 +370,17 @@ pub fn import_bat_credentials(
                     Some(d.post_login_action.clone())
                 },
                 display_name,
-                encrypted_password: enc.unwrap_or_default(),
                 group_id: group_id.clone(),
                 created_at: Utc::now(),
                 updated_at: Utc::now(),
                 ..Default::default()
             };
+            super::credentials::replace_login_secret(
+                &mut cred,
+                &d.password,
+                &import_key,
+                s.encryption_version,
+            )?;
 
             // entries 仅为兼容冗余轨，失败不阻断（归属以 group_id 为事实源）
             if let Some(ref gid) = group_id {
@@ -555,6 +549,34 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
+    }
+
+    #[test]
+    fn json_export_omits_rotation_and_other_accounts() {
+        let master = "offline-export-fixture";
+        let mut store = storage::create_empty_store();
+        store.master_password_hash =
+            crypto::hash_password(master, &store.salt, store.key_derivation_version).unwrap();
+        let key = Zeroizing::new(crypto::derive_key(master, &store.salt, store.key_derivation_version).unwrap());
+        let mut entry = Credential { connection_id: "QAS".into(), ..Default::default() };
+        let set_secret = |entry: &mut Credential, value: &str| {
+            super::super::credentials::replace_login_secret(entry, value, &key, store.encryption_version).unwrap();
+        };
+        set_secret(&mut entry, "other-account-fixture");
+        entry.use_login_account("QAS", "030", "DEMO");
+        set_secret(&mut entry, "previous-fixture");
+        set_secret(&mut entry, "current-fixture");
+        store.credentials.push(entry);
+        let file = std::env::temp_dir().join(format!("sap-manager-export-test-{}.json", Uuid::new_v4()));
+        export_credentials(&Mutex::new(store), master, file.to_string_lossy().into_owned()).unwrap();
+        let exported = fs::read_to_string(&file);
+        fs::remove_file(file).unwrap();
+        let exported = exported.unwrap();
+        let json: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        let entry = json["credentials"][0].as_object().unwrap();
+        assert_eq!(entry["password"], "current-fixture");
+        assert!(!entry.contains_key("rotation"));
+        assert!(!entry.contains_key("other_logins"));
     }
 
     /// 回归：导出包必须保留明文密码，否则「备份 → 恢复」静默丢失全部密码。

@@ -813,10 +813,6 @@ fn stage(
                     .filter(|path| crate::sap_automation::validate_gui_launcher(path).is_ok());
                 draft.created_at = now;
                 draft.updated_at = now;
-                draft.group_id = storage::get_default_group_id(working);
-                if let Some(group) = &draft.group_id {
-                    storage::add_credential_to_group(working, &draft.id, group)?;
-                }
                 working.credentials.push(draft);
                 result.added += 1;
             }
@@ -847,7 +843,11 @@ fn stage(
                 saved.logon_group = draft.logon_group;
                 saved.saprouter = draft.saprouter;
                 if row.connection.client.is_some() {
-                    saved.client = draft.client;
+                    saved.use_login_account(
+                        &saved.system_id.clone(),
+                        &draft.client,
+                        &saved.username.clone(),
+                    );
                 }
                 saved.updated_at = Utc::now();
                 result.updated += 1;

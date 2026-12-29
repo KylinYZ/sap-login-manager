@@ -9,7 +9,7 @@
 //! 页签/页脚固定、内容卡片内部滚动 → 小窗口下底栏按钮不会被挤出可视区。
 
 use super::credential_card::custom_icon_character;
-use super::i18n::t;
+use super::i18n::{t, tf};
 use super::MasterSecret;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -29,6 +29,7 @@ use sap_backend::models::{Credential, Group};
 use crate::state::AppState;
 
 use super::main_page::MainPage;
+use zeroize::Zeroizing;
 
 /// 页签（id，显示名运行时经 i18n 翻译）
 const TABS: [&str; 3] = ["cred", "conn", "snc"];
@@ -92,11 +93,25 @@ fn new_input(window: &mut Window, cx: &mut App, v: &str, ph: &str) -> Entity<Inp
     state
 }
 
+#[derive(Clone, Copy)]
+enum SecretAction {
+    Current,
+    History(usize),
+    Generate { length: usize, symbols: bool },
+}
+
 pub struct CredentialForm {
     editing_id: Option<String>,
     service_uuid: String,
     landscape_draft: bool,
-    has_saved_password: bool,
+    saved_login: Option<Credential>,
+    showing_saved: bool,
+    secret_busy: bool,
+    history_open: bool,
+    visible_history: Option<(usize, Zeroizing<String>)>,
+    generated: bool,
+    generator_length: Entity<InputState>,
+    generator_symbols: bool,
     saving: bool,
     /// 主密码（面板销毁时内存清零）
     /// 受保护的主密码副本（析构自动清零）
@@ -184,7 +199,13 @@ impl CredentialForm {
             editing_id,
             service_uuid: e.uuid.clone(),
             landscape_draft: false,
-            has_saved_password: !e.encrypted_password.is_empty(),
+            showing_saved: false,
+            secret_busy: false,
+            history_open: false,
+            visible_history: None,
+            generated: false,
+            generator_length: new_input(window, cx, "16", ""),
+            generator_symbols: true,
             saving: false,
             master_password,
             weak_main,
@@ -202,7 +223,8 @@ impl CredentialForm {
             },
             environment: e.environment.clone(),
             color_tag: e.color_tag.clone(),
-            group_id: e.group_id.clone(),
+            group_id: sap_backend::storage::business_group(&custom_groups, e.group_id.as_deref())
+                .map(|group| group.id.clone()),
             snc_enabled: e.snc_enabled,
             snc_sso: e.snc_sso,
             snc_qop: if e.snc_qop.is_empty() {
@@ -233,8 +255,6 @@ impl CredentialForm {
             connection_id: new_input(window, cx, &e.connection_id, t("如 SAP-PRD-100")),
             client: new_input(window, cx, &e.client, t("如 100")),
             username: new_input(window, cx, &e.username, t("SAP 用户名")),
-            // 编辑时密码留空 = 不修改（masked 为 builder 方法，需在创建时设置；
-            // 眼睛开关 mask_toggle 挂在渲染的 Input 上）
             password: {
                 let ph = if !e.encrypted_password.is_empty() {
                     t("留空保持不变")
@@ -246,7 +266,7 @@ impl CredentialForm {
             app_server: new_input(window, cx, &e.app_server, t("应用服务器地址")),
             system_number: new_input(window, cx, &e.system_number, t("如 00")),
             message_server: new_input(window, cx, &e.message_server, t("消息服务器地址")),
-            message_server_port: e.message_server_port,
+            message_server_port: e.message_server_port.clone(),
             logon_group: new_input(window, cx, &e.logon_group, t("登录组")),
             saprouter: new_input(window, cx, &e.saprouter, t("如 /H/1.2.3.4/H/")),
             description: new_input(window, cx, &e.description, t("备注描述")),
@@ -259,11 +279,172 @@ impl CredentialForm {
                 t("如 SE38"),
             ),
             content_scroll: ScrollHandle::new(),
+            saved_login: is_edit.then_some(e),
         }
     }
 
     fn val(&self, s: &Entity<InputState>, cx: &App) -> String {
         s.read(cx).value().trim().to_string()
+    }
+
+    fn login_account(&self, cx: &App) -> Credential {
+        Credential {
+            id: self.editing_id.clone().unwrap_or_default(),
+            system_id: self.val(&self.system_id, cx),
+            client: self.val(&self.client, cx),
+            username: self.val(&self.username, cx),
+            ..Default::default()
+        }
+    }
+
+    fn saved_login_for_form(
+        &self,
+        cx: &App,
+    ) -> (&str, Option<&sap_backend::models::PasswordRotation>) {
+        self.saved_login.as_ref().map_or(("", None), |saved| {
+            saved.login_secrets_for(
+                &self.val(&self.system_id, cx),
+                &self.val(&self.client, cx),
+                &self.val(&self.username, cx),
+            )
+        })
+    }
+
+    fn hide_login_secrets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.visible_history = None;
+        self.password.update(cx, |input, cx| {
+            input.set_masked(true, window, cx);
+            if self.showing_saved {
+                input.set_value("", window, cx);
+            }
+        });
+        self.showing_saved = false;
+    }
+
+    fn toggle_login_secret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.secret_busy {
+            return;
+        }
+        let input = self.password.read(cx);
+        if !input.presentation().is_masked() {
+            self.hide_login_secrets(window, cx);
+        } else if !input.value().is_empty() {
+            self.password
+                .update(cx, |input, cx| input.set_masked(false, window, cx));
+        } else if !self.saved_login_for_form(cx).0.is_empty() {
+            self.run_secret_action(SecretAction::Current, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn generate_secret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Ok(length @ 8..=40) = self.val(&self.generator_length, cx).parse::<usize>() else {
+            super::show_operation_error(
+                window,
+                cx,
+                t("无法生成密码"),
+                t("密码长度必须介于 8 到 40 位。").into(),
+                t("请修改长度后重试。"),
+            );
+            return;
+        };
+        self.run_secret_action(
+            SecretAction::Generate {
+                length,
+                symbols: self.generator_symbols,
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn run_secret_action(
+        &mut self,
+        action: SecretAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.secret_busy || self.saving {
+            return;
+        }
+        self.secret_busy = true;
+        let store = AppState::global(cx).store.clone();
+        let master = self.master_password.clone();
+        let account = self.login_account(cx);
+        let requested_account = account.clone();
+        cx.notify();
+        cx.spawn_in(window, async move |this, window| {
+            let result = window
+                .background_executor()
+                .spawn(async move {
+                    match action {
+                        SecretAction::Current => {
+                            cred_cmd::reveal_login_secret(&store, &master, &account, None)
+                        }
+                        SecretAction::History(index) => {
+                            cred_cmd::reveal_login_secret(&store, &master, &account, Some(index))
+                        }
+                        SecretAction::Generate { length, symbols } => {
+                            cred_cmd::generate_login_secret(
+                                &store, &master, &account, length, symbols,
+                            )
+                        }
+                    }
+                })
+                .await;
+            let _ = this.update_in(window, |form, window, cx| {
+                form.secret_busy = false;
+                let account = form.login_account(cx);
+                cx.notify();
+                if form.active_tab != "cred"
+                    || !account.matches_login_account(
+                        &requested_account.system_id,
+                        &requested_account.client,
+                        &requested_account.username,
+                    )
+                {
+                    return;
+                }
+                match result {
+                    Ok(value) if !value.is_empty() => match action {
+                        SecretAction::History(index) if form.history_open => {
+                            form.visible_history = Some((index, value))
+                        }
+                        SecretAction::History(_) => {}
+                        SecretAction::Current | SecretAction::Generate { .. } => {
+                            form.visible_history = None;
+                            form.showing_saved = matches!(action, SecretAction::Current);
+                            if !form.showing_saved {
+                                form.generated = true;
+                                form.dirty = true;
+                                form.field_errors.remove("password");
+                            }
+                            form.password.update(cx, |input, cx| {
+                                input.set_value(value.as_str(), window, cx);
+                                input.set_masked(false, window, cx);
+                                if matches!(action, SecretAction::Generate { .. }) {
+                                    input.focus(window, cx);
+                                    input.select_all(window, cx);
+                                }
+                            });
+                        }
+                    },
+                    Ok(_) => {}
+                    Err(error) => super::show_operation_error(
+                        window,
+                        cx,
+                        if matches!(action, SecretAction::Generate { .. }) {
+                            t("无法生成密码")
+                        } else {
+                            t("无法查看密码")
+                        },
+                        error.to_string(),
+                        t("请重新打开编辑连接后重试。"),
+                    ),
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn mark_landscape_draft(&mut self) {
@@ -312,6 +493,7 @@ impl CredentialForm {
             dialog
                 .title(title)
                 .min_w(px(340.))
+                .on_ok(|_, _, _| false)
                 .on_close(move |_, window, cx| on_close(window, cx))
                 .content(move |content, _, _| {
                     let on_keep = on_keep.clone();
@@ -383,8 +565,14 @@ impl CredentialForm {
             connection_id: self.val(&self.connection_id, cx),
             client: self.val(&self.client, cx),
             username: self.val(&self.username, cx),
-            password: self.password.read(cx).value().to_string(),
+            password: if self.showing_saved {
+                String::new()
+            } else {
+                self.password.read(cx).value().to_string()
+            },
             encrypted_password: String::new(),
+            rotation: None,
+            other_logins: Vec::new(),
             language: self.language.clone(),
             connection_type: self.connection_type.clone(),
             system_id: self.val(&self.system_id, cx),
@@ -408,6 +596,7 @@ impl CredentialForm {
             },
             script_path: None,
             group_id: self.group_id.clone(),
+            script_storage_group: None,
             environment: self.environment.clone(),
             login_count: 0,
             last_login_at: None,
@@ -435,7 +624,7 @@ impl CredentialForm {
     }
 
     fn save(&mut self, login_after_save: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saving || window.has_active_dialog(cx) {
+        if self.saving || self.secret_busy || window.has_active_dialog(cx) {
             return;
         }
         let mut form = self.collect(cx);
@@ -464,7 +653,7 @@ impl CredentialForm {
         }
         if login_after_save
             && !(form.snc_enabled && form.snc_sso)
-            && !self.has_saved_password
+            && self.saved_login_for_form(cx).0.is_empty()
             && form.password.is_empty()
         {
             errors.push(("password", "cred", t("请填写 SAP 登录密码。")));
@@ -536,6 +725,7 @@ impl CredentialForm {
             return;
         }
 
+        self.hide_login_secrets(window, cx);
         self.saving = true;
         self.focus_handle.focus(window, cx);
         cx.notify();
@@ -655,9 +845,13 @@ impl CredentialForm {
                             )
                             .when(selected, |button| button.font_weight(FontWeight::SEMIBOLD))
                             .label(tab_label(id))
-                            .on_click(move |_, _, cx| {
+                            .on_click(move |_, window, cx| {
                                 if let Some(form) = weak.upgrade() {
                                     form.update(cx, |form, cx| {
+                                        if form.active_tab == "cred" && id != "cred" {
+                                            form.hide_login_secrets(window, cx);
+                                            form.history_open = false;
+                                        }
                                         form.active_tab = id;
                                         cx.notify();
                                     });
@@ -1078,6 +1272,191 @@ impl CredentialForm {
         }
     }
 
+    fn render_login_secret(&self, cx: &Context<Self>) -> AnyElement {
+        let (saved, rotation) = self.saved_login_for_form(cx);
+        let has_saved = !saved.is_empty();
+        let input = self.password.read(cx);
+        let masked = input.presentation().is_masked();
+        let toggle = Button::new("form-secret-eye")
+            .xsmall()
+            .text()
+            .icon(if masked {
+                IconName::Eye
+            } else {
+                IconName::EyeOff
+            })
+            .accessibility_label(if masked {
+                t("显示密码")
+            } else {
+                t("隐藏密码")
+            })
+            .disabled(self.secret_busy || (input.value().is_empty() && !has_saved))
+            .on_click(cx.listener(|form, _, window, cx| form.toggle_login_secret(window, cx)));
+        let generator = h_flex()
+            .gap_2()
+            .flex_wrap()
+            .items_center()
+            .child(
+                Button::new("form-generate-secret")
+                    .small()
+                    .label(t("生成密码"))
+                    .disabled(self.secret_busy)
+                    .on_click(cx.listener(|form, _, window, cx| form.generate_secret(window, cx))),
+            )
+            .child(
+                h_flex().gap_1().items_center().child(t("长度")).child(
+                    div().w(px(48.)).child(
+                        Input::new(&self.generator_length)
+                            .small()
+                            .disabled(self.secret_busy),
+                    ),
+                ),
+            )
+            .child(
+                h_flex().gap_1().items_center().child(t("特殊字符")).child(
+                    Switch::new("form-generator-symbols")
+                        .checked(self.generator_symbols)
+                        .disabled(self.secret_busy)
+                        .on_click(cx.listener(|form, _, _, cx| {
+                            form.generator_symbols = !form.generator_symbols;
+                            cx.notify();
+                        })),
+                ),
+            );
+        v_flex()
+            .gap_2()
+            .child(Self::render_field(
+                t("SAP 密码"),
+                false,
+                Input::new(&self.password)
+                    .readonly(self.secret_busy)
+                    .suffix(toggle),
+                self.field_errors.get("password").map(String::as_str),
+                cx,
+            ))
+            .child(generator.text_size(px(super::tokens::TS_SM)))
+            .when(self.generated, |this| {
+                this.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(t("请先在 SAP 更换密码，成功后再保存到管理器。")),
+                )
+            })
+            .when(has_saved, |this| {
+                this.child(self.render_secret_history(rotation, cx))
+            })
+            .into_any_element()
+    }
+
+    fn render_secret_history(
+        &self,
+        rotation: Option<&sap_backend::models::PasswordRotation>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let changed = rotation
+            .map(|rotation| local_timestamp(rotation.saved_at))
+            .unwrap_or_else(|| t("未知").into());
+        let history = rotation
+            .map(|rotation| rotation.history.as_slice())
+            .unwrap_or_default();
+        v_flex()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(tf("上次更换时间 {time}", &[&changed])),
+            )
+            .child(
+                Button::new("form-secret-history")
+                    .small()
+                    .ghost()
+                    .icon(if self.history_open {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .label(t("历史密码"))
+                    .on_click(cx.listener(|form, _, _, cx| {
+                        form.history_open = !form.history_open;
+                        form.visible_history = None;
+                        cx.notify();
+                    })),
+            )
+            .when(self.history_open, |this| {
+                this.when(history.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(t("暂无历史密码")),
+                    )
+                })
+                .children(history.iter().enumerate().map(|(index, entry)| {
+                    let visible = self
+                        .visible_history
+                        .as_ref()
+                        .filter(|(position, _)| *position == index);
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            v_flex()
+                                .min_w_0()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(tf(
+                                            "替换于 {time}",
+                                            &[&local_timestamp(entry.replaced_at)],
+                                        )),
+                                )
+                                .child(div().child(visible.map_or_else(
+                                    || "••••••••".into(),
+                                    |(_, value)| value.as_str().to_owned(),
+                                ))),
+                        )
+                        .child(
+                            Button::new(format!("form-secret-history-eye-{index}"))
+                                .xsmall()
+                                .text()
+                                .icon(if visible.is_some() {
+                                    IconName::EyeOff
+                                } else {
+                                    IconName::Eye
+                                })
+                                .accessibility_label(if visible.is_some() {
+                                    t("隐藏历史密码")
+                                } else {
+                                    t("显示历史密码")
+                                })
+                                .disabled(self.secret_busy)
+                                .on_click(cx.listener(move |form, _, window, cx| {
+                                    if form
+                                        .visible_history
+                                        .as_ref()
+                                        .is_some_and(|(position, _)| *position == index)
+                                    {
+                                        form.visible_history = None;
+                                        cx.notify();
+                                    } else {
+                                        form.run_secret_action(
+                                            SecretAction::History(index),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                })),
+                        )
+                }))
+            })
+            .into_any_element()
+    }
+
     /// 凭据页内容
     fn render_cred_tab(&self, weak: &WeakEntity<Self>, cx: &Context<Self>) -> AnyElement {
         v_flex()
@@ -1133,15 +1512,7 @@ impl CredentialForm {
                 self.field_errors.get("username").map(|e| e.as_str()),
                 cx,
             ))
-            .child(Self::render_field(
-                t("SAP 密码"),
-                false,
-                Input::new(&self.password).mask_toggle(),
-                self.field_errors
-                    .get("password")
-                    .map(|error| error.as_str()),
-                cx,
-            ))
+            .child(self.render_login_secret(cx))
             .child(self.render_lang_row(weak.clone(), cx))
             .into_any_element()
     }
@@ -1198,7 +1569,7 @@ impl CredentialForm {
 
     /// 分组下拉（弹窗底部左下角）
     fn render_group_select(&self, weak: WeakEntity<Self>) -> impl IntoElement + use<> {
-        let default_label = t("默认（按环境归类）");
+        let default_label = t("未分组");
         let current_label = match self.group_id.as_deref() {
             None | Some("") => default_label.to_string(),
             Some(gid) => self
@@ -1394,13 +1765,37 @@ impl Render for CredentialForm {
                 cx.subscribe_in(
                     &entity,
                     window,
-                    move |this, _, event: &InputEvent, _, cx| {
+                    move |this, _, event: &InputEvent, window, cx| {
                         if let InputEvent::Change = event {
                             this.dirty = true;
                             if let Some(k) = key {
-                                if this.field_errors.remove(k).is_some() {
-                                    cx.notify();
+                                this.field_errors.remove(k);
+                                if matches!(k, "system_id" | "client" | "username") {
+                                    this.hide_login_secrets(window, cx);
+                                    this.history_open = false;
+                                    let saved = !this.saved_login_for_form(cx).0.is_empty();
+                                    let clear_generated = this.generated;
+                                    this.generated = false;
+                                    this.password.update(cx, |input, cx| {
+                                        if clear_generated {
+                                            input.set_value("", window, cx);
+                                        }
+                                        input.set_placeholder(
+                                            if saved {
+                                                t("留空保持不变")
+                                            } else {
+                                                t("密码")
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    });
                                 }
+                                if k == "password" {
+                                    this.showing_saved = false;
+                                    this.generated = false;
+                                }
+                                cx.notify();
                             }
                         }
                     },
@@ -1525,6 +1920,13 @@ impl Render for CredentialForm {
     }
 }
 
+fn local_timestamp(value: chrono::DateTime<chrono::Utc>) -> String {
+    value
+        .with_timezone(&chrono::Local)
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string()
+}
+
 fn valid_client(value: &str) -> bool {
     value.len() == 3 && value.bytes().all(|digit| digit.is_ascii_digit())
 }
@@ -1535,6 +1937,71 @@ mod tests {
     use crate::state::AppState;
     use gpui_kit::component::{Root, WindowExt as _};
     use gpui_kit::{AppContext as _, TestAppContext, TestDispatcher};
+
+    #[test]
+    fn editor_eye_reveals_saved_value_and_generation_creates_an_unsaved_draft() {
+        use gpui_kit::{px, size};
+
+        const MASTER: &str = "offline-editor-fixture";
+        const SAVED: &str = "offline-login-fixture";
+        let mut cx = TestAppContext::build(TestDispatcher::new(0), None);
+        let saved = cx.update(|cx| {
+            gpui_kit::init(cx);
+            AppState::init(cx);
+            let mut store = AppState::global(cx).store.lock();
+            let saved = Credential {
+                id: "eye-offline".into(),
+                connection_id: "QAS".into(),
+                system_id: "QAS".into(),
+                client: "030".into(),
+                username: "DEMO".into(),
+                encrypted_password: sap_backend::storage::encrypt_credential_password(&store, MASTER, SAVED).unwrap(),
+                ..Default::default()
+            };
+            store.credentials = vec![saved.clone()];
+            saved
+        });
+        let mut editor = None;
+        let (_, view) = cx.add_window_view(|window, cx| {
+            let main = cx.new(|cx| MainPage::new(MasterSecret::new(MASTER.into()), window, cx));
+            let form = cx.new(|cx| CredentialForm::new(
+                Some(saved), MasterSecret::new(MASTER.into()), main.downgrade(), window, cx,
+            ));
+            editor = Some(form.clone());
+            Root::new(form, window, cx)
+        });
+        let editor = editor.unwrap();
+        view.simulate_resize(size(px(470.), px(940.)));
+        for (generate, revealed) in [(false, true), (false, false), (true, true)] {
+            view.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                editor.update(cx, |form, cx| {
+                    if generate {
+                        form.generate_secret(window, cx);
+                    } else {
+                        form.toggle_login_secret(window, cx);
+                    }
+                });
+            });
+            view.run_until_parked();
+            view.update(|window, cx| {
+                assert!(!window.has_active_dialog(cx));
+                let form = editor.read(cx);
+                let input = form.password.read(cx);
+                assert_eq!(!input.presentation().is_masked(), revealed);
+                if generate {
+                    assert!(form.is_dirty());
+                    let draft = form.collect(cx);
+                    assert_eq!(draft.password.len(), 16);
+                    assert!(draft.password != SAVED);
+                } else {
+                    assert!(!form.is_dirty());
+                    assert!(form.collect(cx).password.is_empty());
+                    assert!(input.value().as_str() == if revealed { SAVED } else { "" });
+                }
+            });
+        }
+    }
 
     #[test]
     fn manual_lock_prompts_and_keeps_unsaved_credentials_when_cancelled() {

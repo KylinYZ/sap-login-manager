@@ -1,4 +1,4 @@
-//! 冷启动居中，完全模式尺寸与精简模式自适应尺寸分开处理。
+//! 冷启动居中，连接管理与快速登录分别处理窗口尺寸。
 use gpui_kit::{px, size, App, Bounds, Global, Pixels, Size, Window};
 use sap_backend::models::ViewMode;
 
@@ -7,8 +7,6 @@ const MIN_HEIGHT: f32 = 310.;
 const DEFAULT_WIDTH: f32 = 880.;
 const DEFAULT_HEIGHT: f32 = 600.;
 const COMPACT_WIDTH: f32 = 460.;
-const COMPACT_ROW_PITCH: f32 = 82.;
-const COMPACT_CHROME_HEIGHT: f32 = 104.;
 const COMPACT_MARGIN: f32 = 24.;
 const PANEL_WIDTH: f32 = 760.;
 const PANEL_HEIGHT: f32 = 600.;
@@ -17,7 +15,7 @@ const PANEL_HEIGHT: f32 = 600.;
 pub(crate) enum WindowLayout {
     Locked,
     Full,
-    Compact { visible: usize },
+    QuickLogin { visible: usize },
     Panel,
 }
 
@@ -106,15 +104,11 @@ fn default_size() -> Size<Pixels> {
     size(px(DEFAULT_WIDTH), px(DEFAULT_HEIGHT))
 }
 
-fn compact_size(visible: usize, usable: Size<Pixels>) -> Size<Pixels> {
-    let requested_height = if visible == 0 {
-        360.
-    } else {
-        COMPACT_CHROME_HEIGHT + COMPACT_ROW_PITCH * visible as f32
-    };
+fn quick_login_size(visible: usize, usable: Size<Pixels>) -> Size<Pixels> {
+    let popup = crate::ui::quick_login::popup_size(visible);
     size(
         px(COMPACT_WIDTH).min(usable.width),
-        px(requested_height.max(MIN_HEIGHT)).min(usable.height),
+        popup.height.max(px(MIN_HEIGHT)).min(usable.height),
     )
 }
 
@@ -133,14 +127,14 @@ pub(crate) fn startup_bounds(cx: &mut App) -> Bounds<Pixels> {
         ViewMode::Full => full
             .and_then(Geometry::dimensions)
             .unwrap_or_else(default_size),
-        ViewMode::Simple => size(px(COMPACT_WIDTH), px(440.)),
+        ViewMode::QuickLogin => size(px(COMPACT_WIDTH), px(440.)),
     };
     let bounds = if let Some(display) = cx.primary_display() {
         centered_in_work_area(desired_size, display.visible_bounds())
     } else {
         Bounds::centered(None, desired_size, cx)
     };
-    // 始终保存一个完全模式基线，关在小窗口中也不会把精简尺寸当成下次的完全模式尺寸。
+    // 单独保存连接管理的尺寸，关闭快速登录窗口时仍能保留管理页的尺寸。
     cx.set_global(WindowSession {
         layout: Some(WindowLayout::Locked),
         center_workspace_on_startup: true,
@@ -207,7 +201,7 @@ pub(crate) fn update_layout(layout: WindowLayout, window: &mut Window, cx: &mut 
         .full
         .and_then(Geometry::dimensions)
         .unwrap_or_else(default_size);
-    let center = matches!(layout, WindowLayout::Full | WindowLayout::Compact { .. })
+    let center = matches!(layout, WindowLayout::Full | WindowLayout::QuickLogin { .. })
         && std::mem::take(&mut session.center_workspace_on_startup);
     let current = window.bounds();
     let work_area = window
@@ -224,15 +218,15 @@ pub(crate) fn update_layout(layout: WindowLayout, window: &mut Window, cx: &mut 
             current.size.height.max(px(440.)),
         ),
         WindowLayout::Full => full_size,
-        WindowLayout::Compact { visible } => {
-            compact_size(visible, usable.map(|area| area.size).unwrap_or(area_size))
+        WindowLayout::QuickLogin { visible } => {
+            quick_login_size(visible, usable.map(|area| area.size).unwrap_or(area_size))
         }
         WindowLayout::Panel => size(
             current.size.width.max(px(PANEL_WIDTH)),
             current.size.height.max(px(PANEL_HEIGHT)),
         ),
     };
-    let area = if matches!(layout, WindowLayout::Compact { .. }) {
+    let area = if matches!(layout, WindowLayout::QuickLogin { .. }) {
         usable
     } else {
         work_area
@@ -248,7 +242,7 @@ pub(crate) fn update_layout(layout: WindowLayout, window: &mut Window, cx: &mut 
             fit_to_work_area(next, area)
         }
     });
-    let compact = matches!(layout, WindowLayout::Compact { .. });
+    let compact = matches!(layout, WindowLayout::QuickLogin { .. });
     if window.is_fullscreen()
         || (window.is_maximized() && !compact)
         || (current == next && !window.is_maximized())
@@ -362,18 +356,12 @@ mod tests {
     }
 
     #[test]
-    fn compact_grows_to_six_complete_rows_at_1080p_150_percent() {
-        let area = Bounds {
-            origin: point(px(0.), px(0.)),
-            size: size(px(1280.), px(688.)),
-        };
-        let usable = inset_work_area(area);
-        assert_eq!(compact_size(1, usable.size), size(px(460.), px(310.)));
-        assert_eq!(compact_size(4, usable.size), size(px(460.), px(432.)));
-        let crowded = compact_size(50, usable.size);
-        assert_eq!(crowded.height, px(640.));
-        assert!(crowded.height >= px(COMPACT_CHROME_HEIGHT + 6. * COMPACT_ROW_PITCH));
-        assert!(crowded.height < px(COMPACT_CHROME_HEIGHT + 7. * COMPACT_ROW_PITCH));
+    fn quick_login_sizes_like_the_popup_and_fits_the_work_area() {
+        let usable = size(px(1200.), px(640.));
+        assert_eq!(quick_login_size(1, usable), size(px(460.), px(310.)));
+        assert_eq!(quick_login_size(50, usable), size(px(460.), px(464.)));
+        let small_area = size(px(440.), px(400.));
+        assert_eq!(quick_login_size(50, small_area), small_area);
     }
 
     #[test]

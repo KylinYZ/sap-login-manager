@@ -2,7 +2,7 @@ use crate::crypto::{
     decrypt, decrypt_gcm, derive_key, encrypt_gcm, encrypt_legacy_cbc, generate_salt,
     hash_password, verify_password, CryptoError, KDF_VERSION_LATEST,
 };
-use crate::models::{Group, StoreData};
+use crate::models::{Credential, Group, StoreData};
 use chrono::Utc;
 use serde_json;
 use std::collections::HashSet;
@@ -513,32 +513,19 @@ pub fn migrate_key_derivation(store: &mut StoreData, password: &str) -> Result<(
     )?);
     let new_key = Zeroizing::new(derive_key(password, &store.salt, KDF_VERSION_LATEST)?);
 
-    // 阶段 1：先解密所有凭据到临时缓冲区（不修改 store）
-    let mut reencrypted: Vec<(usize, String)> = Vec::new();
-    for (idx, cred) in store.credentials.iter().enumerate() {
-        if !cred.encrypted_password.is_empty() {
-            // 用旧密钥和旧加密版本解密（明文缓冲析构自动清零）
-            let plain = Zeroizing::new(if store.encryption_version >= 1 {
-                decrypt_gcm(&cred.encrypted_password, &old_key)?
-            } else {
-                decrypt(&cred.encrypted_password, &old_key)?
-            });
-            // 用新密钥和 GCM 重新加密
-            let new_encrypted = encrypt_gcm(&plain, &new_key)?;
-            reencrypted.push((idx, new_encrypted));
-        }
-    }
-
-    // 阶段 2：全部解密成功后，统一更新 store
-    for (idx, new_encrypted) in reencrypted {
-        store.credentials[idx].encrypted_password = new_encrypted;
-    }
-
-    store.master_password_hash = hash_password(password, &store.salt, KDF_VERSION_LATEST)?;
-    store.key_derivation_version = KDF_VERSION_LATEST;
-    store.encryption_version = 1;
-    store.updated_at = Utc::now();
-    save_store(store)?;
+    let mut updated = store.clone();
+    reencrypt_login_secrets(
+        &mut updated.credentials,
+        &old_key,
+        &new_key,
+        store.encryption_version,
+    )?;
+    updated.master_password_hash = hash_password(password, &store.salt, KDF_VERSION_LATEST)?;
+    updated.key_derivation_version = KDF_VERSION_LATEST;
+    updated.encryption_version = 1;
+    updated.updated_at = Utc::now();
+    save_store(&updated)?;
+    *store = updated;
     Ok(())
 }
 
@@ -569,28 +556,15 @@ fn change_master_password_with_save(
     let old_key = Zeroizing::new(derive_key(old_password, &store.salt, version)?);
     let new_key = Zeroizing::new(derive_key(new_password, &store.salt, KDF_VERSION_LATEST)?);
 
-    // 阶段 1：先解密+重加密所有凭据到临时缓冲区（不修改 store）
-    let mut reencrypted: Vec<(usize, String)> = Vec::new();
-    for (idx, cred) in store.credentials.iter().enumerate() {
-        if !cred.encrypted_password.is_empty() {
-            // 用旧密钥和旧加密版本解密（明文缓冲析构自动清零）
-            let plain = Zeroizing::new(if store.encryption_version >= 1 {
-                decrypt_gcm(&cred.encrypted_password, &old_key)?
-            } else {
-                decrypt(&cred.encrypted_password, &old_key)?
-            });
-            // 用新密钥和 GCM 重新加密
-            let new_encrypted = encrypt_gcm(&plain, &new_key)?;
-            reencrypted.push((idx, new_encrypted));
-        }
-    }
-
     let new_hash = hash_password(new_password, &store.salt, KDF_VERSION_LATEST)?;
     // 主密码验证记录、重新加密的凭据和历史记忆记录必须一起保存。
     let mut updated = store.clone();
-    for (idx, new_encrypted) in reencrypted {
-        updated.credentials[idx].encrypted_password = new_encrypted;
-    }
+    reencrypt_login_secrets(
+        &mut updated.credentials,
+        &old_key,
+        &new_key,
+        store.encryption_version,
+    )?;
 
     updated.master_password_hash = new_hash;
     updated.remembered_master.clear();
@@ -600,6 +574,60 @@ fn change_master_password_with_save(
     save(&updated)?;
     *store = updated;
     Ok(())
+}
+
+fn reencrypt_login_secrets(
+    credentials: &mut [Credential],
+    old_key: &[u8; 32],
+    new_key: &[u8; 32],
+    version: u32,
+) -> Result<(), StorageError> {
+    for credential in credentials {
+        let accounts =
+            std::iter::once((&mut credential.encrypted_password, &mut credential.rotation)).chain(
+                credential
+                    .other_logins
+                    .iter_mut()
+                    .map(|login| (&mut login.encrypted, &mut login.rotation)),
+            );
+        for (current, rotation) in accounts {
+            let values = std::iter::once(current).chain(
+                rotation
+                    .iter_mut()
+                    .flat_map(|rotation| &mut rotation.history)
+                    .map(|entry| &mut entry.encrypted),
+            );
+            for encrypted in values.filter(|value| !value.is_empty()) {
+                let plain = Zeroizing::new(decrypt_login_secret(encrypted, old_key, version)?);
+                *encrypted = encrypt_gcm(&plain, new_key)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn encrypt_login_secret(
+    plain: &str,
+    key: &[u8; 32],
+    version: u32,
+) -> Result<String, StorageError> {
+    if version >= 1 {
+        Ok(encrypt_gcm(plain, key)?)
+    } else {
+        Ok(encrypt_legacy_cbc(plain, key)?)
+    }
+}
+
+pub(crate) fn decrypt_login_secret(
+    encrypted: &str,
+    key: &[u8; 32],
+    version: u32,
+) -> Result<String, StorageError> {
+    if version >= 1 {
+        Ok(decrypt_gcm(encrypted, key)?)
+    } else {
+        Ok(decrypt(encrypted, key)?)
+    }
 }
 
 /// 加密凭据密码（使用 GCM 如果 encryption_version >= 1，否则 CBC）
@@ -614,11 +642,7 @@ pub fn encrypt_credential_password(
         &store.salt,
         store.key_derivation_version,
     )?);
-    if store.encryption_version >= 1 {
-        encrypt_gcm(plain_password, &key).map_err(StorageError::Crypto)
-    } else {
-        encrypt_legacy_cbc(plain_password, &key).map_err(StorageError::Crypto)
-    }
+    encrypt_login_secret(plain_password, &key, store.encryption_version)
 }
 
 /// 解密凭据密码（根据 encryption_version 选择算法）
@@ -632,11 +656,7 @@ pub fn decrypt_credential_password(
         &store.salt,
         store.key_derivation_version,
     )?);
-    if store.encryption_version >= 1 {
-        decrypt_gcm(encrypted, &key).map_err(StorageError::Crypto)
-    } else {
-        decrypt(encrypted, &key).map_err(StorageError::Crypto)
-    }
+    decrypt_login_secret(encrypted, &key, store.encryption_version)
 }
 
 /// 检查是否已设置主密码
@@ -645,6 +665,12 @@ pub fn is_password_set(store: &StoreData) -> bool {
 }
 
 /// 获取默认分组 ID
+/// 旧版内置分组、缺失分组及空归属在连接列表中均视为未分组。
+pub fn business_group<'a>(groups: &'a [Group], id: Option<&str>) -> Option<&'a Group> {
+    let id = id.filter(|id| !id.is_empty())?;
+    groups.iter().find(|group| group.id == id && group.is_business_group())
+}
+
 pub fn get_default_group_id(store: &StoreData) -> Option<String> {
     store
         .groups
@@ -901,20 +927,41 @@ mod tests {
             encrypted_password: encrypted,
             ..Default::default()
         });
+        let previous = "earlier-test-value";
+        let archived = "other-client-test-value";
+        let now = Utc::now();
+        let previous_encrypted = encrypt_credential_password(&store, old, previous).unwrap();
+        let archived_encrypted = encrypt_credential_password(&store, old, archived).unwrap();
+        let cred = &mut store.credentials[0];
+        cred.use_login_account("", "100", "");
+        cred.encrypted_password = archived_encrypted;
+        cred.use_login_account("", "030", "");
+        cred.rotation = Some(crate::models::PasswordRotation {
+            saved_at: now,
+            history: vec![crate::models::PreviousPassword {
+                encrypted: previous_encrypted,
+                replaced_at: now,
+            }],
+        });
         write_store_to(&path, &store).unwrap();
         let before = fs::read_to_string(&path).unwrap();
 
         let wrong_password = change_master_password_with_save(&mut store, "incorrect", new, |_| {
             panic!("an incorrect current password must never reach storage")
         });
-        assert!(matches!(wrong_password, Err(StorageError::WrongMasterPassword)));
+        assert!(matches!(
+            wrong_password,
+            Err(StorageError::WrongMasterPassword)
+        ));
 
         // Block the temporary file before the original store can be replaced.
         fs::create_dir(dir.tmp()).unwrap();
-        assert!(change_master_password_with_save(&mut store, old, new, |updated| {
-            write_store_to(&path, updated)
-        })
-        .is_err());
+        assert!(
+            change_master_password_with_save(&mut store, old, new, |updated| {
+                write_store_to(&path, updated)
+            })
+            .is_err()
+        );
         assert!(fs::read_to_string(&path).unwrap() == before);
         assert!(serde_json::to_string_pretty(&store).unwrap() == before);
         fs::remove_dir(dir.tmp()).unwrap();
@@ -933,7 +980,22 @@ mod tests {
         let cred = &reloaded.credentials[0];
         assert_eq!(cred.id, "offline-connection");
         assert_eq!(cred.client, "030");
-        assert!(decrypt_credential_password(&reloaded, new, &cred.encrypted_password).unwrap() == fixture_secret);
+        assert!(
+            decrypt_credential_password(&reloaded, new, &cred.encrypted_password).unwrap()
+                == fixture_secret
+        );
+        let rotation = cred.rotation.as_ref().unwrap();
+        assert_eq!(rotation.saved_at, now);
+        assert_eq!(rotation.history[0].replaced_at, now);
+        assert!(
+            decrypt_credential_password(&reloaded, new, &rotation.history[0].encrypted).unwrap()
+                == previous
+        );
+        assert!(
+            decrypt_credential_password(&reloaded, new, cred.login_secrets_for("", "100", "").0)
+                .unwrap()
+                == archived
+        );
         #[cfg(windows)]
         assert!(fs::read_to_string(dir.bak()).unwrap() == before);
     }

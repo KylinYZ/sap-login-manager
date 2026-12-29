@@ -1,11 +1,15 @@
 use crate::commands::{CmdResult, CommandError};
 use crate::crypto::{decrypt, decrypt_gcm, derive_key};
-use crate::models::{Credential, Group, StoreData};
+use crate::models::{Credential, Group, PasswordRotation, PreviousPassword, StoreData};
 use crate::storage;
 use chrono::Utc;
+use rand::seq::{IndexedRandom, SliceRandom};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use uuid::Uuid;
+use zeroize::{Zeroize, Zeroizing};
+
+const HISTORY_LIMIT: usize = 5;
 
 /// 锁中毒（持锁线程 panic 后）转为命令错误的统一写法
 fn poisoned(e: impl std::fmt::Display) -> CommandError {
@@ -17,6 +21,7 @@ fn poisoned(e: impl std::fmt::Display) -> CommandError {
 /// 脚本指针 / 服务 UUID / 收藏排序 / 消息服务器端口 / 创建时间（v4 Must #1）。
 fn preserve_unmanaged_fields(credential: &mut Credential, existing: &Credential) {
     credential.script_path = existing.script_path.clone();
+    credential.script_storage_group = existing.script_storage_group.clone();
     credential.uuid = existing.uuid.clone();
     credential.config_id = existing.config_id.clone();
     credential.favorite_order = existing.favorite_order;
@@ -92,15 +97,20 @@ fn add_credential_internal(
     }
     credential.encrypted_password =
         storage::encrypt_credential_password(&s, master_password, &credential.password)?;
-    credential.password = String::new();
+    credential.rotation = (!credential.password.is_empty()).then(|| PasswordRotation {
+        saved_at: Utc::now(),
+        history: Vec::new(),
+    });
+    credential.other_logins.clear();
+    credential.password.zeroize();
 
     credential.login_count = 0;
     credential.last_login_at = None;
     credential.created_at = Utc::now();
     credential.updated_at = Utc::now();
 
-    // 根据环境自动归入对应系统分组
-    let group_id = resolve_group_id(&s, &credential);
+    let group_id = storage::business_group(&s.groups, credential.group_id.as_deref())
+        .map(|group| group.id.clone());
     credential.group_id = group_id.clone();
 
     if let Some(ref gid) = group_id {
@@ -120,7 +130,16 @@ fn add_credential_internal(
 pub fn update_credential(
     store: &Mutex<StoreData>,
     master_password: &str,
+    credential: Credential,
+) -> CmdResult<Credential> {
+    update_credential_with_save(store, master_password, credential, storage::save_store)
+}
+
+fn update_credential_with_save(
+    store: &Mutex<StoreData>,
+    master_password: &str,
     mut credential: Credential,
+    save: impl FnOnce(&StoreData) -> Result<(), storage::StorageError>,
 ) -> CmdResult<Credential> {
     let mut guard = store.lock().map_err(poisoned)?;
     let mut s = guard.clone(); // 工作副本：持久化成功后才提交，避免内存/磁盘分叉
@@ -140,15 +159,24 @@ pub fn update_credential(
         reject_archived_group(&s, credential.group_id.as_deref())?;
     }
 
-    if !credential.password.is_empty() {
-        // 只有真正重新加密时才需要验密（留空保持原密码的路径不派生新密钥）
+    let existing = &mut s.credentials[idx];
+    existing.use_login_account(
+        &credential.system_id,
+        &credential.client,
+        &credential.username,
+    );
+    credential.encrypted_password = std::mem::take(&mut existing.encrypted_password);
+    credential.rotation = existing.rotation.take();
+    credential.other_logins = std::mem::take(&mut existing.other_logins);
+    let new_secret = Zeroizing::new(std::mem::take(&mut credential.password));
+    if !new_secret.is_empty() {
         ensure_master_password(&s, master_password)?;
-        credential.encrypted_password =
-            storage::encrypt_credential_password(&s, master_password, &credential.password)?;
-        credential.password = String::new();
-    } else if credential.encrypted_password.is_empty() {
-        // 密码未修改时，保留原有的加密密码
-        credential.encrypted_password = s.credentials[idx].encrypted_password.clone();
+        let key = Zeroizing::new(derive_key(
+            master_password,
+            &s.salt,
+            s.key_derivation_version,
+        )?);
+        replace_login_secret(&mut credential, &new_secret, &key, s.encryption_version)?;
     }
 
     // 保留原有的 login_count 和 last_login_at
@@ -156,12 +184,18 @@ pub fn update_credential(
     credential.last_login_at = s.credentials[idx].last_login_at;
     credential.updated_at = Utc::now();
 
-    // 根据环境重新解析分组
-    let new_group_id = resolve_group_id(&s, &credential);
-    credential.group_id = new_group_id.clone();
-
+    let old_business_group = storage::business_group(&s.groups, old_group_id.as_deref());
+    let new_business_group = storage::business_group(&s.groups, credential.group_id.as_deref());
+    // 仅编辑环境时保留旧版未分组记录的存储归属，兼容已有脚本目录。
+    let new_group_id = if old_business_group.map(|g| &g.id) == new_business_group.map(|g| &g.id) {
+        old_group_id.clone()
+    } else {
+        new_business_group.map(|g| g.id.clone())
+    };
     // 表单不管理这些字段，整体替换前必须从原凭据带回（v4 Must #1）
     preserve_unmanaged_fields(&mut credential, &s.credentials[idx]);
+    credential.group_id = old_group_id.clone();
+    credential.set_group_membership(new_group_id.clone());
     s.credentials[idx] = credential.clone();
 
     // 如果分组变更，同步更新分组的 entries 列表
@@ -181,7 +215,7 @@ pub fn update_credential(
         }
     }
 
-    storage::save_store(&s)?;
+    save(&s)?;
     *guard = s; // 持久化成功，提交内存
 
     Ok(credential)
@@ -216,15 +250,14 @@ pub fn restore_credentials(
         }
         cred.password = String::new();
         cred.updated_at = Utc::now();
-        // 目标分组不存在（或为空）时回退默认分组，
-        // 避免悬挂 group_id 使凭据在 UI 分组筛选中不可见
+        // 原分组已删除时恢复到未分组，脚本仍使用原目录。
         let target = match cred.group_id.clone() {
             Some(ref gid) if !gid.is_empty() && s.groups.iter().any(|g| &g.id == gid) => {
                 Some(gid.clone())
             }
-            _ => storage::get_default_group_id(&s),
+            _ => None,
         };
-        cred.group_id = target.clone();
+        cred.set_group_membership(target.clone());
         if let Some(ref gid) = target {
             // entries 冗余轨，失败不阻断
             let _ = storage::add_credential_to_group(&mut s, &cred.id, gid);
@@ -237,6 +270,172 @@ pub fn restore_credentials(
         *guard = s; // 持久化成功，提交内存
     }
     Ok(restored)
+}
+
+/// 保存一个明确提交的新密码。当前密码与历史记录由调用方一起持久化。
+pub(super) fn replace_login_secret(
+    credential: &mut Credential,
+    new_secret: &str,
+    key: &[u8; 32],
+    version: u32,
+) -> CmdResult<()> {
+    if new_secret.is_empty() {
+        return Ok(());
+    }
+    let current = &credential.encrypted_password;
+    let has_previous = if current.is_empty() {
+        false
+    } else {
+        let previous = Zeroizing::new(storage::decrypt_login_secret(current, key, version)?);
+        if previous.as_str() == new_secret {
+            return Ok(());
+        }
+        !previous.is_empty()
+    };
+    let encrypted = storage::encrypt_login_secret(new_secret, key, version)?;
+    let now = Utc::now();
+    let previous = std::mem::replace(&mut credential.encrypted_password, encrypted);
+    let rotation = credential.rotation.get_or_insert_with(|| PasswordRotation {
+        saved_at: now,
+        history: Vec::new(),
+    });
+    if has_previous {
+        rotation.history.insert(
+            0,
+            PreviousPassword {
+                encrypted: previous,
+                replaced_at: now,
+            },
+        );
+        rotation.history.truncate(HISTORY_LIMIT);
+    }
+    rotation.saved_at = now;
+    Ok(())
+}
+
+fn login_secret_snapshot(
+    store: &Mutex<StoreData>,
+    account: &Credential,
+) -> CmdResult<(Option<Credential>, String, u32, u32)> {
+    let s = store.lock().map_err(poisoned)?;
+    let saved = if account.id.is_empty() {
+        None
+    } else {
+        Some(
+            s.credentials
+                .iter()
+                .find(|c| c.id == account.id)
+                .ok_or_else(|| CommandError::NotFound {
+                    entity: "凭据",
+                    id: account.id.clone(),
+                })?,
+        )
+    };
+    Ok((
+        saved.cloned(),
+        s.salt.clone(),
+        s.key_derivation_version,
+        s.encryption_version,
+    ))
+}
+
+pub fn reveal_login_secret(
+    store: &Mutex<StoreData>,
+    master: &str,
+    account: &Credential,
+    history_index: Option<usize>,
+) -> CmdResult<Zeroizing<String>> {
+    let (saved, salt, kdf, version) = login_secret_snapshot(store, account)?;
+    let encrypted = saved.as_ref().and_then(|saved| {
+        let (current, rotation) =
+            saved.login_secrets_for(&account.system_id, &account.client, &account.username);
+        match history_index {
+            None => Some(current),
+            Some(index) => rotation?
+                .history
+                .get(index)
+                .map(|entry| entry.encrypted.as_str()),
+        }
+    });
+    let Some(encrypted) = encrypted.filter(|value| !value.is_empty()) else {
+        return Ok(Zeroizing::new(String::new()));
+    };
+    let key = Zeroizing::new(derive_key(master, &salt, kdf)?);
+    Ok(Zeroizing::new(storage::decrypt_login_secret(
+        encrypted, &key, version,
+    )?))
+}
+
+pub fn generate_login_secret(
+    store: &Mutex<StoreData>,
+    master: &str,
+    account: &Credential,
+    length: usize,
+    symbols: bool,
+) -> CmdResult<Zeroizing<String>> {
+    if !(8..=40).contains(&length) {
+        return Err(CommandError::InvalidInput(
+            "密码长度必须介于 8 到 40 位。".into(),
+        ));
+    }
+    let (saved, salt, kdf, version) = login_secret_snapshot(store, account)?;
+    let mut used = Vec::new();
+    if let Some(saved) = saved {
+        let (current, rotation) =
+            saved.login_secrets_for(&account.system_id, &account.client, &account.username);
+        let ciphertexts = std::iter::once(current)
+            .chain(
+                rotation
+                    .iter()
+                    .flat_map(|rotation| &rotation.history)
+                    .map(|entry| entry.encrypted.as_str()),
+            )
+            .filter(|encrypted| !encrypted.is_empty());
+        let key = Zeroizing::new(derive_key(master, &salt, kdf)?);
+        for encrypted in ciphertexts {
+            used.push(Zeroizing::new(storage::decrypt_login_secret(
+                encrypted, &key, version,
+            )?));
+        }
+    }
+    Ok(generate_distinct_secret(length, symbols, &used))
+}
+
+fn generate_distinct_secret(
+    length: usize,
+    symbols: bool,
+    used: &[Zeroizing<String>],
+) -> Zeroizing<String> {
+    let mut groups: Vec<&[u8]> = vec![
+        b"ABCDEFGHJKLMNPQRSTUVWXYZ",
+        b"abcdefghijkmnopqrstuvwxyz",
+        b"23456789",
+    ];
+    if symbols {
+        groups.push(b"!@#_+-=");
+    }
+    let alphabet: Vec<u8> = groups
+        .iter()
+        .flat_map(|group| group.iter().copied())
+        .collect();
+    let mut rng = rand::rng();
+    loop {
+        let mut bytes = Zeroizing::new(Vec::with_capacity(length));
+        for group in &groups {
+            bytes.push(*group.choose(&mut rng).expect("nonempty character group"));
+        }
+        for _ in groups.len()..length {
+            bytes.push(*alphabet.choose(&mut rng).expect("nonempty alphabet"));
+        }
+        bytes.shuffle(&mut rng);
+        let candidate = std::str::from_utf8(&bytes).expect("ASCII alphabet");
+        if used
+            .iter()
+            .all(|previous| !previous.eq_ignore_ascii_case(candidate))
+        {
+            return Zeroizing::new(candidate.to_owned());
+        }
+    }
 }
 
 /// 获取解密后的密码（用于复制到剪贴板，前端配合自动清空策略）
@@ -271,37 +470,6 @@ pub fn get_decrypted_password(
     } else {
         decrypt(&encrypted, &key).map_err(CommandError::from)
     }
-}
-
-/// 根据环境类型解析目标分组 ID
-/// 优先级：自建分组 > 环境对应系统分组 > 默认分组
-fn resolve_group_id(store: &StoreData, credential: &Credential) -> Option<String> {
-    // 如果用户指定了自建分组（非系统、非默认分组），使用它
-    if let Some(ref gid) = credential.group_id {
-        if !gid.is_empty() {
-            if let Some(g) = store.groups.iter().find(|g| g.id == *gid) {
-                if !g.is_system && !g.is_default {
-                    return Some(gid.clone());
-                }
-            }
-        }
-    }
-
-    // 根据环境类型归入对应系统分组（分组不存在时回退默认分组，
-    // 避免悬挂 group_id 或 add_credential 整体失败）
-    let system_group = match credential.environment.as_str() {
-        "production" => Some("group-production"),
-        "test" => Some("group-test"),
-        "development" => Some("group-development"),
-        "configuration" => Some("group-configuration"),
-        _ => None,
-    };
-    if let Some(gid) = system_group {
-        if store.groups.iter().any(|g| g.id == gid) {
-            return Some(gid.to_string());
-        }
-    }
-    storage::get_default_group_id(store)
 }
 
 // === Groups ===
@@ -344,6 +512,85 @@ pub(super) fn check_login_credential(store: &Mutex<StoreData>, id: &str) -> CmdR
 pub fn get_groups(store: &Mutex<StoreData>) -> CmdResult<Vec<Group>> {
     let s = store.lock().map_err(poisoned)?;
     Ok(s.groups.clone())
+}
+
+#[derive(Clone)]
+pub struct GroupOrderChange {
+    previous: Vec<String>,
+    current: Vec<String>,
+}
+
+/// 将业务分组插到目标分组之前或之后。
+pub fn move_business_group(
+    store: &Mutex<StoreData>, source: &str, target: &str, after: bool,
+) -> CmdResult<Option<GroupOrderChange>> {
+    let mut guard = store.lock().map_err(poisoned)?;
+    move_business_group_with(&mut guard, source, target, after, storage::save_store)
+}
+
+fn move_business_group_with(
+    current: &mut StoreData,
+    source: &str,
+    target: &str,
+    after: bool,
+    save: impl FnOnce(&StoreData) -> Result<(), storage::StorageError>,
+) -> CmdResult<Option<GroupOrderChange>> {
+    let slots = business_group_slots(current);
+    let order: Vec<_> = slots.iter().map(|&slot| current.groups[slot].id.clone()).collect();
+    let position = |id: &str| order.iter().position(|group_id| group_id == id)
+        .ok_or_else(|| CommandError::NotFound { entity: "可排序分组", id: id.to_owned() });
+    let source = position(source)?;
+    let target = position(target)?;
+    if source == target { return Ok(None); }
+    let destination = target - usize::from(source < target) + usize::from(after);
+    if source == destination { return Ok(None); }
+
+    let mut positions = slots.clone();
+    let moved = positions.remove(source);
+    positions.insert(destination, moved);
+    let reordered = positions.iter().map(|&slot| current.groups[slot].id.clone()).collect();
+    save_group_order(current, &slots, &positions, save)?;
+    Ok(Some(GroupOrderChange { previous: order, current: reordered }))
+}
+
+pub fn undo_group_order(store: &Mutex<StoreData>, change: GroupOrderChange) -> CmdResult<()> {
+    let mut guard = store.lock().map_err(poisoned)?;
+    undo_group_order_with(&mut guard, change, storage::save_store)
+}
+
+fn undo_group_order_with(
+    current: &mut StoreData,
+    change: GroupOrderChange,
+    save: impl FnOnce(&StoreData) -> Result<(), storage::StorageError>,
+) -> CmdResult<()> {
+    let slots = business_group_slots(current);
+    if !slots.iter().map(|&slot| &current.groups[slot].id).eq(&change.current) {
+        return Err(CommandError::Other("分组顺序已变化，请重新调整分组。".into()));
+    }
+    let positions_by_id: HashMap<_, _> = slots.iter().map(|&slot| (current.groups[slot].id.as_str(), slot)).collect();
+    let previous: Vec<_> = change.previous.iter().map(|id| positions_by_id[id.as_str()]).collect();
+    save_group_order(current, &slots, &previous, save)
+}
+
+fn business_group_slots(current: &StoreData) -> Vec<usize> {
+    current.groups.iter().enumerate()
+        .filter(|(_, group)| group.is_business_group() && !group.is_archived())
+        .map(|(index, _)| index).collect()
+}
+
+fn save_group_order(
+    current: &mut StoreData,
+    slots: &[usize],
+    positions: &[usize],
+    save: impl FnOnce(&StoreData) -> Result<(), storage::StorageError>,
+) -> CmdResult<()> {
+    let mut working = current.clone();
+    for (&slot, &position) in slots.iter().zip(positions) {
+        working.groups[slot] = current.groups[position].clone();
+    }
+    save(&working)?;
+    *current = working;
+    Ok(())
 }
 
 pub fn add_group(store: &Mutex<StoreData>, mut group: Group) -> CmdResult<Group> {
@@ -455,41 +702,75 @@ fn set_group_archived_with(
     Ok(())
 }
 
-/// 批量移动凭据到指定分组
+#[derive(Debug, Clone)]
+pub struct GroupMove {
+    credential_id: String,
+    from: Option<String>,
+    to: Option<String>,
+    moved_at: chrono::DateTime<Utc>,
+}
+
+/// 拖放、单条和批量移动共用同一个保存入口。空目标代表未分组。
 pub fn batch_move_to_group(
     store: &Mutex<StoreData>,
-    credential_ids: Vec<String>,
-    group_id: String,
-) -> CmdResult<usize> {
+    ids: Vec<String>,
+    target: Option<String>,
+) -> CmdResult<Vec<GroupMove>> {
     let mut guard = store.lock().map_err(poisoned)?;
-    // 目标分组不存在时直接拒绝，避免「entries 已移除但 group_id 未更新」的半程状态
-    if !guard.groups.iter().any(|g| g.id == group_id) {
-        return Err(CommandError::Other("目标分组不存在".to_string()));
+    apply_group_moves(&mut guard, ids.into_iter().map(|id| (id, target.clone(), None)), storage::save_store)
+}
+
+pub fn undo_group_moves(store: &Mutex<StoreData>, moves: Vec<GroupMove>) -> CmdResult<()> {
+    let mut guard = store.lock().map_err(poisoned)?;
+    let undo = moves.into_iter().map(|m| (m.credential_id, m.from, Some((m.to, m.moved_at))));
+    apply_group_moves(&mut guard, undo, storage::save_store).map(|_| ())
+}
+
+type GroupMoveRequest = (String, Option<String>, Option<(Option<String>, chrono::DateTime<Utc>)>);
+
+fn apply_group_moves(
+    current: &mut StoreData,
+    requests: impl IntoIterator<Item = GroupMoveRequest>,
+    save: impl FnOnce(&StoreData) -> Result<(), storage::StorageError>,
+) -> CmdResult<Vec<GroupMove>> {
+    let mut working = current.clone();
+    let mut moves = Vec::new();
+    for (id, target, expected) in requests {
+        if let Some(target) = target.as_deref() {
+            storage::business_group(&working.groups, Some(target)).ok_or_else(|| CommandError::NotFound {
+                entity: "目标分组", id: target.to_owned(),
+            })?;
+            reject_archived_group(&working, Some(target))?;
+        }
+        let cred = working.credentials.iter_mut().find(|cred| cred.id == id)
+            .ok_or_else(|| CommandError::NotFound { entity: "连接", id: id.clone() })?;
+        let source = storage::business_group(&working.groups, cred.group_id.as_deref());
+        if source.is_some_and(Group::is_archived) {
+            return Err(CommandError::InvalidInput("连接所在分组已归档，请先恢复分组。".into()));
+        }
+        let from = source.map(|group| group.id.clone());
+        if expected.is_some_and(|(group, at)| group != from || at != cred.updated_at) {
+            return Err(CommandError::InvalidInput("连接已发生变化，请重新选择目标分组。".into()));
+        }
+        if from == target {
+            continue;
+        }
+        let moved_at = Utc::now();
+        cred.set_group_membership(target.clone());
+        cred.updated_at = moved_at;
+        for group in &mut working.groups {
+            group.entries.retain(|entry| entry != &id);
+        }
+        if let Some(target) = &target {
+            storage::add_credential_to_group(&mut working, &id, target)?;
+        }
+        moves.push(GroupMove { credential_id: id, from, to: target, moved_at });
     }
-    reject_archived_group(&guard, Some(&group_id))?;
-    let mut s = guard.clone(); // 工作副本：持久化成功后才提交
-
-    let mut moved = 0;
-
-    for id in &credential_ids {
-        // 从所有分组中移除该凭据
-        for group in &mut s.groups {
-            group.entries.retain(|eid| eid != id);
-        }
-        // 添加到目标分组（已前置校验存在，不会 GroupNotFound）
-        if storage::add_credential_to_group(&mut s, id, &group_id).is_ok() {
-            moved += 1;
-        }
-        // 更新凭据的 group_id
-        if let Some(cred) = s.credentials.iter_mut().find(|c| &c.id == id) {
-            cred.group_id = Some(group_id.clone());
-            cred.updated_at = Utc::now();
-        }
+    if !moves.is_empty() {
+        save(&working)?;
+        *current = working;
     }
-
-    storage::save_store(&s)?;
-    *guard = s; // 持久化成功，提交内存
-    Ok(moved)
+    Ok(moves)
 }
 
 /// 批量设置收藏（true=收藏，false=取消收藏）
@@ -607,18 +888,12 @@ pub fn delete_group(store: &Mutex<StoreData>, id: String) -> CmdResult<()> {
         return Err(CommandError::Other("系统分组不可删除".to_string()));
     }
 
-    // 默认行为：将凭据移入默认分组，避免孤儿数据
-    let default_group_id =
-        storage::get_default_group_id(&s).ok_or_else(|| CommandError::NotFound {
-            entity: "默认分组",
-            id: "group-default".to_string(),
-        })?;
+    // 删除业务分组后保留连接和挂载脚本。
     for cred in &mut s.credentials {
         if cred.group_id.as_deref() == Some(&id) {
-            cred.group_id = Some(default_group_id.clone());
+            cred.set_group_membership(None);
         }
     }
-    // 从默认分组的 entries 中无需操作（凭据已通过 group_id 关联）
     s.groups.retain(|g| g.id != id);
     storage::save_store(&s)?;
     *guard = s; // 持久化成功，提交内存
@@ -626,7 +901,7 @@ pub fn delete_group(store: &Mutex<StoreData>, id: String) -> CmdResult<()> {
 }
 
 /// 删除分组（带选项）
-/// mode: "move" = 将凭据移入默认分组后删除分组
+/// mode: "move" = 解除凭据归属后删除分组
 ///       "delete" = 删除分组内所有凭据后删除分组
 pub fn delete_group_with_options(
     store: &Mutex<StoreData>,
@@ -653,27 +928,11 @@ pub fn delete_group_with_options(
 
     match mode.as_str() {
         "move" => {
-            // 将凭据移入默认分组
-            let default_group_id =
-                storage::get_default_group_id(&s).ok_or_else(|| CommandError::NotFound {
-                    entity: "默认分组",
-                    id: "group-default".to_string(),
-                })?;
-            for eid in &entry_ids {
-                // 更新凭据的 group_id
-                if let Some(cred) = s.credentials.iter_mut().find(|c| c.id == *eid) {
-                    cred.group_id = Some(default_group_id.clone());
+            for cred in &mut s.credentials {
+                if cred.group_id.as_deref() == Some(&id) {
+                    cred.set_group_membership(None);
                     cred.updated_at = Utc::now();
                 }
-            }
-            // 将凭据 ID 添加到默认分组的 entries
-            if let Some(default_group) = s.groups.iter_mut().find(|g| g.id == default_group_id) {
-                for eid in &entry_ids {
-                    if !default_group.entries.contains(eid) {
-                        default_group.entries.push(eid.clone());
-                    }
-                }
-                default_group.updated_at = Utc::now();
             }
         }
         "delete" => {
@@ -700,31 +959,7 @@ pub fn move_credential_to_group(
     credential_id: String,
     group_id: String,
 ) -> CmdResult<()> {
-    let mut guard = store.lock().map_err(poisoned)?;
-    // 先校验目标分组存在，再做任何变更（失败不产生半程状态）
-    if !guard.groups.iter().any(|g| g.id == group_id) {
-        return Err(CommandError::Other("目标分组不存在".to_string()));
-    }
-    reject_archived_group(&guard, Some(&group_id))?;
-    let mut s = guard.clone(); // 工作副本：持久化成功后才提交
-
-    // 从所有分组中移除该凭据
-    for group in &mut s.groups {
-        group.entries.retain(|eid| eid != &credential_id);
-    }
-
-    // 添加到目标分组（已前置校验，entries 冗余轨失败不阻断）
-    let _ = storage::add_credential_to_group(&mut s, &credential_id, &group_id);
-
-    // 更新凭据的 group_id
-    if let Some(cred) = s.credentials.iter_mut().find(|c| c.id == credential_id) {
-        cred.group_id = Some(group_id);
-        cred.updated_at = Utc::now();
-    }
-
-    storage::save_store(&s)?;
-    *guard = s; // 持久化成功，提交内存
-    Ok(())
+    batch_move_to_group(store, vec![credential_id], Some(group_id)).map(|_| ())
 }
 
 // === 收藏 ===
@@ -1037,6 +1272,189 @@ pub fn batch_login(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dragging_business_groups_persists_order_without_changing_membership() {
+        let mut store = storage::create_empty_store();
+        for (id, archived) in [("a", false), ("archived", true), ("b", false), ("c", false)] {
+            store.groups.push(serde_json::from_value(serde_json::json!({
+                "id": id, "archived": archived, "entries": [id],
+            })).unwrap());
+        }
+        store.credentials.push(Credential { id: "a".into(), group_id: Some("a".into()), ..Default::default() });
+        let built_in_count = store.groups.len() - 4;
+        let order = |s: &StoreData| s.groups[built_in_count..].iter().map(|g| g.id.clone()).collect::<Vec<_>>();
+        let failed = move_business_group_with(&mut store, "a", "c", true, |_| {
+            Err(storage::StorageError::Io(std::io::Error::other("simulated write failure")))
+        });
+        assert!(failed.is_err());
+        assert_eq!(order(&store), ["a", "archived", "b", "c"]);
+        let change = move_business_group_with(&mut store, "a", "c", true, |saved| {
+            assert_eq!(order(saved), ["b", "archived", "c", "a"]);
+            assert_eq!(saved.credentials[0].group_id.as_deref(), Some("a"));
+            assert_eq!(saved.groups.last().unwrap().entries, ["a"]);
+            Ok(())
+        }).unwrap().unwrap();
+        undo_group_order_with(&mut store, change.clone(), |_| Ok(())).unwrap();
+        assert_eq!(order(&store), ["a", "archived", "b", "c"]);
+        assert!(undo_group_order_with(&mut store, change, |_| panic!("stale order")).is_err());
+        assert!(move_business_group_with(&mut store, "a", "b", false, |_| panic!("unchanged order")).unwrap().is_none());
+        move_business_group_with(&mut store, "c", "b", false, |_| Ok(())).unwrap();
+        assert_eq!(order(&store), ["a", "archived", "c", "b"]);
+        assert!(move_business_group_with(&mut store, "a", "archived", true, |_| panic!("invalid target")).is_err());
+    }
+
+    #[test]
+    fn group_move_persists_membership_and_preserves_environment_and_script() {
+        let mut store = storage::create_empty_store();
+        for (id, archived) in [("a", false), ("b", false), ("archived", true)] {
+            store.groups.push(serde_json::from_value(serde_json::json!({
+                "id": id, "group_name": id, "archived": archived,
+            })).unwrap());
+        }
+        store.credentials.push(Credential {
+            id: "entry".into(), group_id: Some("a".into()), environment: "test".into(),
+            script_path: Some("scripts/a/entry/check.json".into()), ..Default::default()
+        });
+        storage::add_credential_to_group(&mut store, "entry", "a").unwrap();
+        let request = || ("entry".into(), Some("b".into()), None);
+        let failed = apply_group_moves(&mut store, [request()], |_| {
+            Err(storage::StorageError::Io(std::io::Error::other("simulated write failure")))
+        });
+        assert!(failed.is_err());
+        assert_eq!(store.credentials[0].group_id.as_deref(), Some("a"));
+        let moves = apply_group_moves(&mut store, [request(), request()], |_| Ok(())).unwrap();
+        let [moved] = moves.as_slice() else { panic!("expected one moved connection") };
+        let serialized = serde_json::to_vec(&store).unwrap();
+        let mut reloaded: StoreData = serde_json::from_slice(&serialized).unwrap();
+        let connection = &reloaded.credentials[0];
+        assert_eq!(connection.environment, "test");
+        assert_eq!(connection.group_id.as_deref(), Some("b"));
+        assert_eq!(connection.script_group_id(), Some("a"));
+        assert_eq!(connection.script_path.as_deref(), Some("scripts/a/entry/check.json"));
+        assert!(storage::business_group(&reloaded.groups, Some("a")).unwrap().entries.is_empty());
+        assert_eq!(storage::business_group(&reloaded.groups, Some("b")).unwrap().entries, ["entry"]);
+        for (id, target) in [("missing", "b"), ("entry", "archived"), ("entry", "group-test")] {
+            assert!(apply_group_moves(&mut reloaded, [(id.into(), Some(target.into()), None)], |_| {
+                panic!("invalid move must not persist");
+            }).is_err());
+        }
+        apply_group_moves(&mut reloaded, [(moved.credential_id.clone(), moved.from.clone(),
+            Some((moved.to.clone(), moved.moved_at)))], |_| Ok(())).unwrap();
+        assert_eq!(reloaded.credentials[0].group_id.as_deref(), Some("a"));
+        apply_group_moves(&mut reloaded, [("entry".into(), None, None)], |_| Ok(())).unwrap();
+        assert!(reloaded.credentials[0].group_id.is_none());
+        assert_eq!(reloaded.credentials[0].script_group_id(), Some("a"));
+    }
+
+    #[test]
+    fn rotation_persists_only_real_changes_and_keeps_five_previous_values_per_account() {
+        let master = "rotation-test-fixture";
+        let store = store_with_master(master);
+        let account = Credential {
+            id: "entry".into(),
+            system_id: "QAS".into(),
+            client: "030".into(),
+            username: "USER".into(),
+            ..Default::default()
+        };
+        let mut initial = account.clone();
+        {
+            let mut data = store.lock().unwrap();
+            initial.encrypted_password =
+                storage::encrypt_credential_password(&data, master, "fixture-0").unwrap();
+            data.credentials.push(initial.clone());
+        }
+        let submit = |account: &Credential, secret: &str| {
+            let mut form = account.clone();
+            form.password = secret.into();
+            update_credential_with_save(&store, master, form, |_| Ok(())).unwrap()
+        };
+        for number in 1..=6 {
+            let new_value = format!("fixture-{number}");
+            let saved = submit(&account, &new_value);
+            let rotation = saved.rotation.unwrap();
+            assert_eq!(rotation.history.len(), number.min(HISTORY_LIMIT));
+            assert_eq!(rotation.history[0].replaced_at, rotation.saved_at);
+        }
+        let mut renamed = account.clone();
+        renamed.display_name = Some("Renamed".into());
+        let unchanged =
+            serde_json::to_value(&store.lock().unwrap().credentials[0].rotation).unwrap();
+        for secret in ["", "fixture-6"] {
+            let saved = submit(&renamed, secret);
+            assert_eq!(serde_json::to_value(saved.rotation).unwrap(), unchanged);
+        }
+        let mut rejected = account.clone();
+        rejected.password = "fixture-unsaved".into();
+        assert!(update_credential_with_save(&store, master, rejected, |_| {
+            Err(storage::StorageError::WritesBlockedAfterInitFailure)
+        })
+        .is_err());
+        assert!(
+            reveal_login_secret(&store, master, &account, None)
+                .unwrap()
+                .as_str()
+                == "fixture-6"
+        );
+        assert!(
+            reveal_login_secret(&store, master, &account, Some(4))
+                .unwrap()
+                .as_str()
+                == "fixture-1"
+        );
+
+        let mut other = account.clone();
+        other.client = "100".into();
+        assert!(reveal_login_secret(&store, master, &other, None)
+            .unwrap()
+            .is_empty());
+        assert!(submit(&other, "other-account-fixture")
+            .rotation
+            .unwrap()
+            .history
+            .is_empty());
+        let saved = submit(&account, "");
+        assert_eq!(serde_json::to_value(saved.rotation).unwrap(), unchanged);
+        assert!(
+            reveal_login_secret(&store, master, &other, None)
+                .unwrap()
+                .as_str()
+                == "other-account-fixture"
+        );
+
+        let serialized = serde_json::to_string(&*store.lock().unwrap()).unwrap();
+        assert!(!serialized.contains("fixture-"));
+        let restored = Mutex::new(serde_json::from_str(&serialized).unwrap());
+        assert!(
+            reveal_login_secret(&restored, master, &account, Some(0))
+                .unwrap()
+                .as_str()
+                == "fixture-5"
+        );
+    }
+
+    #[test]
+    fn generated_secrets_satisfy_character_options_and_exclude_known_values() {
+        for (length, symbols) in [(8, false), (16, true), (40, true)] {
+            let used = vec![
+                Zeroizing::new("AbC1234x".to_owned()),
+                Zeroizing::new("Dd56Ef78".to_owned()),
+            ];
+            let result = generate_distinct_secret(length, symbols, &used);
+            assert_eq!(result.len(), length);
+            assert!(result.bytes().any(|value| value.is_ascii_uppercase()));
+            assert!(result.bytes().any(|value| value.is_ascii_lowercase()));
+            assert!(result.bytes().any(|value| value.is_ascii_digit()));
+            assert_eq!(
+                result.bytes().any(|value| value.is_ascii_punctuation()),
+                symbols
+            );
+            assert!(used
+                .iter()
+                .all(|value| !value.eq_ignore_ascii_case(&result)));
+        }
+    }
 
     #[test]
     fn archive_updates_only_group_status_after_persisting() {

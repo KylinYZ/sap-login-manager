@@ -13,7 +13,7 @@ pub struct AppState {
     pub store: Store,
     /// 主界面弱引用（设置变更后通知主页重渲染）
     pub main_page: Option<WeakEntity<MainPage>>,
-    /// 根视图弱引用（子视图绕过 action 焦点链直接打开面板，如分组管理）
+    /// 根视图弱引用（供子视图直接打开面板或切换模式）
     pub weak_app: Option<WeakEntity<SapApp>>,
     /// Windows 原生集成（系统托盘 + 全局热键），持有即生效
     #[cfg(windows)]

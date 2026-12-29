@@ -13,10 +13,10 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use sap_backend::models::Credential;
+use sap_backend::models::{Credential, Group};
 use unicode_segmentation::UnicodeSegmentation as _;
 
-use super::main_page::MainPage;
+use super::main_page::{ConnectionDrag, MainPage};
 use super::tokens::{self, env_soft_colors};
 
 /// 环境标签文案（副标题 chip，颜色+文字双编码）；未分组不显示标签
@@ -28,6 +28,18 @@ pub fn env_label(env: &str) -> Option<&'static str> {
         "configuration" => Some(t("配置")),
         _ => None,
     }
+}
+
+pub(super) fn environment_badge(env: &str, cx: &App) -> impl IntoElement + use<> {
+    let (background, foreground) = env_soft_colors(env, cx);
+    div()
+        .flex_none()
+        .rounded(px(tokens::R_INNER))
+        .px_2()
+        .text_size(px(tokens::TS_BASE))
+        .bg(background)
+        .text_color(foreground)
+        .child(env_label(env).unwrap_or_else(|| t("未分类")))
 }
 
 /// 登录可用性：缺失信息提示（None = 可登录）
@@ -104,6 +116,8 @@ pub fn render_card(
     saving_list_change: bool,
     // 正在登录的凭据 ID（匹配的卡片按钮显示「登录中…」并禁用）
     logging_in_id: Option<&str>,
+    group: Option<&Group>,
+    show_group: bool,
     weak: &WeakEntity<MainPage>,
     cx: &App,
 ) -> impl IntoElement + use<> {
@@ -117,28 +131,11 @@ pub fn render_card(
     let login_disabled = hint.is_some();
     let is_logging = logging_in_id == Some(id.as_str());
     let is_fav = cred.is_favorite;
-    let (env_bg, env_color) = env_soft_colors(&cred.environment, cx);
-    let environment = || {
-        div()
-            .flex_none()
-            .rounded(px(tokens::R_INNER))
-            .px_1()
-            .text_size(px(tokens::TS_BASE))
-            .bg(env_bg)
-            .text_color(env_color)
-            .child(env_label(&cred.environment).unwrap_or_else(|| t("未分类")))
-    };
-    let avatar_text: String = (if cred.system_id.is_empty() {
-        display_name.clone()
-    } else {
-        cred.system_id.clone()
-    })
-    .chars()
-    .take(3)
-    .collect::<String>()
-    .to_uppercase();
+    let group_name = group.map_or_else(|| t("未分组").to_owned(), |g| g.group_name.clone());
+    let environment = || environment_badge(&cred.environment, cx);
+    let system = if cred.system_id.is_empty() { cred.connection_id.clone() } else { cred.system_id.clone() };
 
-    let row_height = if compact { px(50.) } else { px(66.) };
+    let row_height = if compact { px(50.) } else { px(60.) };
     let hover_bg = cx.theme().secondary;
 
     let sel_bg = {
@@ -285,6 +282,7 @@ pub fn render_card(
                 )
                 .item(visibility_item(weak.clone(), id.clone(), shows_in_simple)
                     .disabled(saving_list_change))
+                .item(move_group_item(weak.clone(), id.clone()).disabled(saving_list_change))
                 .item(config_export_item(id.clone()))
                 .separator()
                 .item(
@@ -328,22 +326,34 @@ pub fn render_card(
                         }),
                 ),
         )
+        .child({
+            let weak = weak.clone();
+            let drag = ConnectionDrag {
+                id: id.clone(),
+                name: display_name.clone(),
+                group: group.map(|group| group.id.clone()),
+            };
+            h_flex().id(format!("group-drag-{id}")).flex_none().size(px(GRIP_WIDTH))
+                .debug_selector(|| "connection-drag-handle".into())
+                .justify_center().rounded(px(tokens::R_INNER)).text_color(cx.theme().muted_foreground)
+                .child(Icon::new(IconName::GripVertical).size_4())
+                .when(!saving_list_change, |handle| {
+                    let id = id.clone();
+                    handle.cursor_grab().hover(move |style| style.bg(hover_bg))
+                        .tab_stop(true)
+                        .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            if let Some(page) = weak.upgrade() {
+                                page.update(cx, |p, cx| p.open_move_dialog(id.clone(), window, cx));
+                            }
+                        })
+                })
+        })
         .child(
             h_flex()
                 .flex_1()
                 .min_w_0()
-                .gap_3()
-                .when(wide, |cell| {
-                    cell.child(
-                        h_flex()
-                            .size(px(36.))
-                            .flex_none()
-                            .justify_center()
-                            .rounded(px(8.))
-                            .bg(cx.theme().sidebar)
-                            .child(system_avatar(cred, &display_name, px(16.), cx.theme().primary)),
-                    )
-                })
                 .child(
                     v_flex()
                         .flex_1()
@@ -365,9 +375,11 @@ pub fn render_card(
                                     div()
                                         .truncate()
                                         .text_color(cx.theme().muted_foreground)
-                                        .child(avatar_text),
+                                        .child(system),
                                 )
-                                .when(!wide, |line| line.child(environment())),
+                                .when(!wide, |line| line.child(environment()))
+                                .when(!show_group, |line| line.child(div().min_w_0().truncate()
+                                    .text_color(cx.theme().muted_foreground).child(group_name.clone()))),
                         ),
                 ),
         )
@@ -401,6 +413,9 @@ pub fn render_card(
                     .child(environment()),
             )
         })
+        .when(show_group, |row| row.child(div().debug_selector(|| "connection-group-cell".into())
+            .w(px(GROUP_WIDTH)).flex_none().truncate()
+            .text_size(px(tokens::TS_BASE)).text_color(cx.theme().muted_foreground).child(group_name)))
         // 登录与更多操作保持固定列宽。
         .child(
             h_flex()
@@ -499,6 +514,7 @@ pub fn render_card(
                                             },
                                         ))
                                         .item(config_export_item(id.clone()))
+                                        .item(move_group_item(weak.clone(), id.clone()).disabled(saving_list_change))
                                         .item(
                                             visibility_item(
                                                 weak.clone(),
@@ -515,6 +531,8 @@ pub fn render_card(
 }
 
 pub(super) const CHECK_WIDTH: f32 = 22.;
+pub(super) const GRIP_WIDTH: f32 = 20.;
+pub(super) const GROUP_WIDTH: f32 = 88.;
 pub(super) const ACTIONS_WIDTH: f32 = 104.;
 pub(super) const ENV_WIDTH: f32 = 78.;
 
@@ -532,37 +550,9 @@ pub(super) fn custom_icon_character(value: &str) -> Option<&str> {
     characters.next().is_none().then_some(first)
 }
 
-fn system_avatar_character<'a>(cred: &'a Credential, display_name: &'a str) -> Option<&'a str> {
-    cred.icon_character
-        .as_deref()
-        .and_then(custom_icon_character)
-        .or_else(|| display_name.trim_start().graphemes(true).next())
-}
-
-pub(super) fn system_avatar(
-    cred: &Credential,
-    display_name: &str,
-    size: Pixels,
-    color: Hsla,
-) -> AnyElement {
-    if let Some(character) = system_avatar_character(cred, display_name) {
-        return div()
-            .text_size(size)
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(color)
-            .child(character.to_owned())
-            .into_any_element();
-    }
-
-    Icon::new(system_icon(&cred.environment))
-        .with_size(size)
-        .text_color(color)
-        .into_any_element()
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{custom_icon_character, row_click, system_avatar_character, Credential, RowClick};
+    use super::{custom_icon_character, row_click, RowClick};
     use gpui_kit::Modifiers;
 
     #[test]
@@ -580,33 +570,9 @@ mod tests {
     }
 
     #[test]
-    fn system_avatar_character_uses_override_then_display_name() {
-        let legacy: Credential = serde_json::from_str(r#"{"display_name":" 开发系统"}"#).unwrap();
-        assert!(legacy.icon_character.is_none());
-        let name = legacy.display_name.as_deref().unwrap();
-        assert_eq!(system_avatar_character(&legacy, name), Some("开"));
-        assert_eq!(system_avatar_character(&legacy, "QAS"), Some("Q"));
-        assert_eq!(system_avatar_character(&legacy, "  "), None);
-
-        let mut custom = Credential {
-            icon_character: Some("测".into()),
-            ..Default::default()
-        };
-        let json = serde_json::to_string(&custom).unwrap();
-        let saved: Credential = serde_json::from_str(&json).unwrap();
-        assert_eq!(system_avatar_character(&saved, "新名称"), Some("测"));
-        custom.icon_character = None;
-        assert_eq!(system_avatar_character(&custom, "新名称"), Some("新"));
+    fn custom_icon_character_requires_one_grapheme() {
         assert_eq!(custom_icon_character("AB"), None);
         assert_eq!(custom_icon_character(" é "), Some("é"));
-    }
-}
-
-fn system_icon(environment: &str) -> IconName {
-    match environment {
-        "production" => IconName::Factory,
-        "test" | "development" => IconName::Code,
-        _ => IconName::Layers,
     }
 }
 
@@ -616,16 +582,24 @@ pub(super) fn config_export_item(id: String) -> PopupMenuItem {
     })
 }
 
+fn move_group_item(weak: WeakEntity<MainPage>, id: String) -> PopupMenuItem {
+    PopupMenuItem::new(t("移至分组")).on_click(move |_, window, cx| {
+        if let Some(page) = weak.upgrade() {
+            page.update(cx, |p, cx| p.open_move_dialog(id.clone(), window, cx));
+        }
+    })
+}
+
 fn visibility_item(weak: WeakEntity<MainPage>, id: String, visible: bool) -> PopupMenuItem {
     PopupMenuItem::new(if visible {
-        t("在精简模式隐藏")
+        t("在快速登录中隐藏")
     } else {
-        t("在精简模式显示")
+        t("在快速登录中显示")
     })
     .on_click(move |_, window, cx| {
         if let Some(page) = weak.upgrade() {
             page.update(cx, |p, cx| {
-                p.toggle_simple_visibility(id.clone(), window, cx)
+                p.toggle_quick_login_visibility(id.clone(), window, cx)
             });
         }
     })

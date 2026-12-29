@@ -2,33 +2,34 @@
 //!
 //! 对应 Tauri 版 App.tsx 主列表：
 //! - 搜索匹配：显示名/连接名/系统/客户端/用户名/描述/服务器/路由/登录组/SNC 名/环境/分组名
-//! - 分组筛选：全部（默认分组=全部）→ 收藏 → 系统分组（按环境）→ 自定义分组（按 group_id）
+//! - 左侧业务分组与右侧环境筛选独立，支持拖放调整连接归属。
 //! - 卡片式列表（uniform_list 虚拟滚动），后台线程执行 SAP 登录
 //! - 多选：勾选框 / Ctrl、Shift 点选；底部批量操作栏
 
 use super::MasterSecret;
 use super::i18n::{t, tf};
+use std::{cell::Cell, rc::Rc};
 use std::collections::{HashMap, HashSet};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Colorize as _, Disableable as _, Icon, Sizable as _, ThemeStyled as _,
+    ActiveTheme as _, Colorize as _, Disableable as _, Icon, Sizable as _,
     WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    menu::{DropdownMenu as _, PopupMenuItem},
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use sap_backend::commands::{credentials as cred_cmd, sap as sap_cmd, settings as settings_cmd};
-use sap_backend::models::{Credential, Group, ViewMode};
+use sap_backend::models::{Credential, Group};
+use sap_backend::storage::business_group;
 
 use crate::state::AppState;
 
@@ -36,7 +37,7 @@ use super::credential_card;
 use super::credential_form::{ENV_CODES, LANG_CODES, environment_label, language_label};
 use super::tokens;
 
-pub(super) const SIDEBAR_WIDTH: f32 = 184.;
+pub(super) const SIDEBAR_WIDTH: f32 = 208.;
 pub(super) const SIDEBAR_AT: f32 = 800.;
 
 fn environment_choices() -> [(&'static str, &'static str); 5] {
@@ -49,98 +50,64 @@ fn environment_choices() -> [(&'static str, &'static str); 5] {
     ]
 }
 
+fn environment_filter_label(key: Option<&str>, label: &'static str, cx: &App) -> impl IntoElement {
+    match key {
+        Some(env) => credential_card::environment_badge(env, cx).into_any_element(),
+        None => div().child(label).into_any_element(),
+    }
+}
+
 use super::cred_filter::{
     SortBy, credential_in_group, env_alias, env_rank, retain_active_connections, within_recent_days,
 };
-pub(crate) use super::cred_filter::{group_display_name, system_group_env};
+use super::cred_filter::system_group_env;
 
-/// 分组下拉弹层：菜单行（勾选标记 + 名称 + 数量徽标）。主题色由调用方传入。
-#[allow(clippy::too_many_arguments)] // 纯渲染组装函数，状态位逐项显式传参比聚合体可读
-fn group_menu_row(
-    id: String,
-    label: String,
-    count: usize,
-    checked: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    hover_bg: gpui_kit::Hsla,
-    muted: gpui_kit::Hsla,
-    primary: gpui_kit::Hsla,
-) -> AnyElement {
-    h_flex()
-        .id(id)
-        .items_center()
-        .gap_2()
-        .px_2()
-        .py(px(6.))
-        .rounded(px(super::tokens::R_INNER))
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover_bg))
-        // 按压反馈：比 hover 再深一档（secondary 中间调在明暗主题下压暗都可辨）
-        .active(move |s| s.bg(hover_bg.darken(0.08)))
-        .on_click(on_click)
-        .child(
-            div()
-                .w(px(14.))
-                .flex_none()
-                .children(checked.then(|| Icon::new(IconName::Check).size_3().text_color(primary))),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(px(super::tokens::TS_SM))
-                .child(label),
-        )
-        .child(
-            div()
-                .flex_none()
-                .text_size(px(super::tokens::TS_XS))
-                .text_color(muted)
-                .child(count.to_string()),
-        )
-        .into_any_element()
+const UNGROUPED: &str = "";
+
+fn new_group_menu_item(page: WeakEntity<MainPage>) -> PopupMenuItem {
+    PopupMenuItem::new(t("新建分组")).on_click(move |_, window, cx| {
+        super::group_manager::open_create_group_dialog(page.clone(), window, cx);
+    })
 }
 
-/// 分组下拉弹层：分区头（chevron + 标题 + 计数，点击折叠/展开）。主题色由调用方传入。
-fn group_menu_section(
-    id: &'static str,
-    title: String,
-    collapsed: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    hover_bg: gpui_kit::Hsla,
-    muted: gpui_kit::Hsla,
-) -> AnyElement {
-    h_flex()
-        .id(id)
-        .items_center()
-        .gap_1()
-        .mt_1()
-        .px_2()
-        .py_1()
-        .rounded(px(super::tokens::R_INNER))
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover_bg))
-        .active(move |s| s.bg(hover_bg.darken(0.08)))
-        .on_click(on_click)
-        .child(
-            Icon::new(if collapsed {
-                IconName::ChevronRight
-            } else {
-                IconName::ChevronDown
-            })
-            .size_3()
-            .flex_none()
-            .text_color(muted),
-        )
-        .child(
-            div()
-                .text_size(px(super::tokens::TS_XS))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(muted)
-                .child(title),
-        )
-        .into_any_element()
+#[derive(Clone)]
+pub(super) struct ConnectionDrag {
+    pub id: String,
+    pub name: String,
+    pub group: Option<String>,
+}
+
+impl Render for ConnectionDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex().gap_2().px_3().py_2().rounded(cx.theme().radius).border_1()
+            .border_color(cx.theme().primary).bg(cx.theme().popover)
+            .child(Icon::new(IconName::FolderInput).size_4())
+            .child(div().max_w(px(240.)).truncate().child(self.name.clone()))
+    }
+}
+
+fn startup_filters(id: &str, groups: &[Group]) -> (Option<String>, Option<String>) {
+    if let Some(env) = system_group_env(id) {
+        return (None, Some(env.to_owned()));
+    }
+    let group = matches!(id, "favorites" | "recent")
+        || business_group(groups, Some(id)).is_some_and(|g| !g.is_archived());
+    (group.then(|| id.to_owned()), None)
+}
+
+#[derive(Clone)]
+struct GroupDrag {
+    id: String,
+    name: String,
+}
+
+impl Render for GroupDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex().gap_2().px_3().py_2().rounded(cx.theme().radius).border_1()
+            .border_color(cx.theme().primary).bg(cx.theme().popover)
+            .child(Icon::new(IconName::GripVertical).size_4())
+            .child(div().max_w(px(200.)).truncate().child(self.name.clone()))
+    }
 }
 
 pub struct MainPage {
@@ -163,15 +130,13 @@ pub struct MainPage {
     has_archived_connections: bool,
     /// 分组
     groups: Vec<Group>,
-    /// 默认分组 ID（选中时显示全部，与 Tauri 版一致）
-    default_group_id: Option<String>,
+    archived_groups: Vec<Group>,
+    show_archived_groups: bool,
     /// 筛选结果是可见凭据的下标，每次重载后重算。
     filtered: Vec<usize>,
     /// 置顶的凭据 ID
     pinned: HashSet<String>,
-    hidden_in_simple: HashSet<String>,
-    simple_visible: Vec<usize>,
-    view_mode: ViewMode,
+    hidden_in_quick_login: HashSet<String>,
     compact_mode: bool,
     saving_list_change: bool,
     /// 当前排序方式
@@ -184,24 +149,14 @@ pub struct MainPage {
     /// 登录进行中（防重复触发）
     logging_in: bool,
     last_login_request: Option<std::time::Instant>,
-    simple_selection: Option<String>,
-    simple_scroll: UniformListScrollHandle,
     /// 正在登录的凭据 ID（单条登录时卡片按钮显示「登录中…」并禁用）
     logging_in_id: Option<String>,
     #[cfg(test)]
     pub(super) simulated_launch: Option<sap_backend::commands::CmdResult<()>>,
     /// 刚复制密码成功的凭据 ID（卡片显示 ✓，1.5s 后清除）
     copied_id: Option<String>,
-    /// 分组下拉弹层：系统分组分区折叠状态
-    collapsed_system: bool,
-    /// 分组下拉弹层：自定义分组分区折叠状态
-    collapsed_custom: bool,
-    /// 分组下拉触发器实测宽度（on_prepaint 每帧记录，弹层与触发器同宽）
-    group_pop_width: f32,
-    /// 卡片列表滚动 handle（uniform_list 每帧复用，供滚动条 overlay 读取位置）
+    sidebar_open: bool,
     list_scroll: UniformListScrollHandle,
-    /// 分组下拉弹层滚动 handle
-    group_menu_scroll: ScrollHandle,
     /// 批量移动弹层滚动 handle
     batch_move_scroll: ScrollHandle,
     /// 待确认的删除凭据 ID（Some = 弹出确认框中）
@@ -233,7 +188,7 @@ impl MainPage {
                 Vec::new()
             }
         };
-        let mut groups = match cred_cmd::get_groups(&store) {
+        let groups = match cred_cmd::get_groups(&store) {
             Ok(g) => g,
             Err(e) => {
                 log::warn!("加载分组失败：{e}");
@@ -242,33 +197,14 @@ impl MainPage {
             }
         };
         let has_archived_connections = retain_active_connections(&mut credentials, &groups);
-        groups.retain(|group| !group.is_archived());
+        let (archived_groups, groups): (Vec<_>, Vec<_>) =
+            groups.into_iter().partition(Group::is_archived);
         let load_error = (!load_error.is_empty()).then(|| load_error.join("；"));
         if let Some(ref err) = load_error {
             window.push_notification(tf("加载失败：{e}", &[err]), cx);
         }
-        let (default_group_setting, default_group_id, settings) = {
-            let s = store.lock();
-            (
-                s.settings.default_group.clone(),
-                sap_backend::storage::get_default_group_id(&s),
-                s.settings.clone(),
-            )
-        };
-
-        // 初始分组：设置中的默认分组（校验存在）
-        let selected_group = match default_group_setting.as_str() {
-            "" => None,
-            "favorites" => Some("favorites".to_string()),
-            "recent" => Some("recent".to_string()),
-            gid => {
-                if groups.iter().any(|g| g.id == gid) {
-                    Some(gid.to_string())
-                } else {
-                    None
-                }
-            }
-        };
+        let settings = store.lock().settings.clone();
+        let (selected_group, env_filter) = startup_filters(&settings.default_group, &groups);
 
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(t("搜索系统、集团或账号")));
@@ -288,16 +224,15 @@ impl MainPage {
             search_query: String::new(),
             selected_group,
             recent_days: if settings.recent_days == 0 { 7 } else { settings.recent_days },
-            env_filter: None,
+            env_filter,
             credentials,
             has_archived_connections,
             groups,
-            default_group_id,
+            archived_groups,
+            show_archived_groups: false,
             filtered: Vec::new(),
             pinned: settings.pinned_credential_ids.into_iter().collect(),
-            hidden_in_simple: settings.hidden_in_simple.into_iter().collect(),
-            simple_visible: Vec::new(),
-            view_mode: settings.view_mode,
+            hidden_in_quick_login: settings.hidden_in_simple.into_iter().collect(),
             compact_mode: settings.compact_mode,
             saving_list_change: false,
             sort_by: SortBy::Default,
@@ -306,23 +241,17 @@ impl MainPage {
             keyboard_selected_ix: None,
             logging_in: false,
             last_login_request: None,
-            simple_selection: None,
-            simple_scroll: UniformListScrollHandle::new(),
             logging_in_id: None,
             #[cfg(test)]
             simulated_launch: None,
             copied_id: None,
-            collapsed_system: false,
-            collapsed_custom: false,
-            group_pop_width: 280.0,
+            sidebar_open: false,
             list_scroll: UniformListScrollHandle::new(),
-            group_menu_scroll: ScrollHandle::new(),
             batch_move_scroll: ScrollHandle::new(),
             pending_delete_cred_id: None,
             load_error,
             _search_subscription,
         };
-        page.update_simple_visible();
         page.refilter();
         page
     }
@@ -353,7 +282,7 @@ impl MainPage {
             }
         };
         match cred_cmd::get_groups(&store) {
-            Ok(mut groups) => {
+            Ok(groups) => {
                 if let Some(mut credentials) = credentials {
                     self.has_archived_connections =
                         retain_active_connections(&mut credentials, &groups);
@@ -363,10 +292,8 @@ impl MainPage {
                     groups.iter().any(|group| group.id == id && group.is_archived())
                 }) {
                     self.selected_group = None;
-                    self.env_filter = None;
                 }
-                groups.retain(|group| !group.is_archived());
-                self.groups = groups;
+                (self.archived_groups, self.groups) = groups.into_iter().partition(Group::is_archived);
             }
             Err(e) => {
                 log::warn!("刷新分组失败，保留上次数据：{e}");
@@ -380,16 +307,15 @@ impl MainPage {
         };
         {
             let s = store.lock();
-            self.default_group_id = sap_backend::storage::get_default_group_id(&s);
             self.pinned = s.settings.pinned_credential_ids.iter().cloned().collect();
-            self.hidden_in_simple = s.settings.hidden_in_simple.iter().cloned().collect();
-            self.view_mode = s.settings.view_mode;
+            self.hidden_in_quick_login = s.settings.hidden_in_simple.iter().cloned().collect();
             self.compact_mode = s.settings.compact_mode;
         }
-        self.update_simple_visible();
         // 分组被删除时回退到全部（favorites/recent 为虚拟分组，不校验）
         if let Some(ref gid) = self.selected_group {
-            if gid != "favorites" && gid != "recent" && !self.groups.iter().any(|g| &g.id == gid) {
+            if !matches!(gid.as_str(), "favorites" | "recent" | UNGROUPED)
+                && business_group(&self.groups, Some(gid)).is_none()
+            {
                 self.selected_group = None;
             }
         }
@@ -397,44 +323,10 @@ impl MainPage {
         cx.notify();
     }
 
-    /// 分组管理穿透（v1.5.3）：从分组管理面板跳转到指定分组的凭据列表。
-    /// 系统分组（环境映射）/自定义分组/收藏统一走 selected_group 语义
-    /// （与 refilter 分组匹配一致）；同时清除环境 chip，避免交集为空的困惑。
-    pub fn drill_to_group(&mut self, group_id: String, cx: &mut Context<Self>) {
-        self.selected_group = Some(group_id);
-        self.env_filter = None;
-        self.refilter();
-        cx.notify();
-    }
-
-    /// 活动栏虚拟分组开关：选中同组再点一次回「全部」
-    ///（收藏 / 最近登录，点击后分组下拉同步切换到对应虚拟分组）
-    pub(crate) fn toggle_virtual_group(&mut self, gid: &'static str, cx: &mut Context<Self>) {
-        self.selected_group = if self.selected_group.as_deref() == Some(gid) {
-            None
-        } else {
-            Some(gid.to_string())
-        };
-        self.env_filter = None;
-        self.refilter();
-        cx.notify();
-    }
-
-    /// 回到默认分组（设置 default_group；""=全部）：点击左上角 S logo 触发。
-    /// 收藏 / 最近登录等临时视图由此一键还原（v1.5.6 用户反馈恢复历史行为）
-    pub fn reset_to_default_group(&mut self, cx: &mut Context<Self>) {
-        let dg = {
-            let s = AppState::global(cx).store.lock();
-            s.settings.default_group.clone()
-        };
-        self.selected_group = match dg.as_str() {
-            "" => None,
-            "favorites" => Some("favorites".to_string()),
-            "recent" => Some("recent".to_string()),
-            gid if self.groups.iter().any(|g| g.id == gid) => Some(gid.to_string()),
-            _ => None,
-        };
-        self.env_filter = None;
+    fn select_group(&mut self, group: Option<String>, cx: &mut Context<Self>) {
+        self.selected_group = group;
+        self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.sidebar_open = false;
         self.refilter();
         cx.notify();
     }
@@ -472,7 +364,7 @@ impl MainPage {
         let q = self.search_query.to_lowercase();
         let selected_group = self.selected_group.as_deref();
         let env_filter = self.env_filter.as_deref();
-        let default_group_id = self.default_group_id.as_deref();
+        let groups = &self.groups;
         let recent_days = self.recent_days;
 
         // 结构化条件可以叠加（AND），其余词合并后仍在单个字段中做整串匹配。
@@ -494,13 +386,12 @@ impl MainPage {
         }
         let plain_q = plain_terms.join(" ");
         let structured = !env_filters.is_empty() || !grp_filters.is_empty();
-        // 每个分组只计算一次存储名和当前界面译名。
+        // 每个分组只计算一次可搜索名称。
         let mut group_names = HashMap::new();
+        let ungrouped_name = t("未分组").to_lowercase();
         if !q.is_empty() && (!structured || !plain_q.is_empty() || !grp_filters.is_empty()) {
-            for group in &self.groups {
-                group_names.entry(group.id.as_str()).or_insert_with(|| {
-                    (group.group_name.to_lowercase(), group_display_name(group).to_lowercase())
-                });
+            for group in groups.iter().filter(|group| group.is_business_group()) {
+                group_names.insert(group.id.as_str(), group.group_name.to_lowercase());
             }
         }
 
@@ -508,7 +399,7 @@ impl MainPage {
         self.filtered.clear();
         self.filtered.extend(credentials.iter().enumerate().filter_map(|(ix, c)| {
             if env_filter.is_some_and(|e| c.environment != e)
-                || !credential_in_group(c, selected_group, default_group_id, recent_days)
+                || !credential_in_group(c, selected_group, groups, recent_days)
                 || !env_filters.iter().all(|e| c.environment == *e)
             {
                 return None;
@@ -516,12 +407,11 @@ impl MainPage {
             if q.is_empty() {
                 return Some(ix);
             }
-            let group_names = c.group_id.as_deref().and_then(|id| group_names.get(id));
+            let group_name = c.group_id.as_deref().and_then(|id| group_names.get(id));
             let matches_group = |term: &str| {
-                group_names.is_some_and(|(name, translated)| {
-                    (!name.is_empty() && name.contains(term))
-                        || (!translated.is_empty() && translated.contains(term))
-                })
+                group_name.is_some_and(|name| !name.is_empty() && name.contains(term))
+                    || (group_name.is_none() && !term.is_empty()
+                        && ungrouped_name.contains(term))
             };
             if !grp_filters.iter().all(|g| matches_group(g)) {
                 return None;
@@ -840,13 +730,13 @@ impl MainPage {
         }
     }
 
-    pub(super) fn toggle_simple_visibility(
+    pub(super) fn toggle_quick_login_visibility(
         &mut self,
         id: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.save_list_change(window, cx, "设置精简显示失败", move |store| {
+        self.save_list_change(window, cx, "设置快速登录显示失败", move |store| {
             settings_cmd::update_settings(store, |settings| {
                 if settings.hidden_in_simple.contains(&id) {
                     settings.hidden_in_simple.retain(|hidden| hidden != &id);
@@ -855,62 +745,6 @@ impl MainPage {
                 }
             })
         });
-    }
-
-    pub(super) fn view_mode(&self) -> ViewMode {
-        self.view_mode
-    }
-
-    pub(super) fn simple_visible_count(&self) -> usize {
-        self.simple_visible.len()
-    }
-
-    fn update_simple_visible(&mut self) {
-        self.simple_visible.clear();
-        self.simple_visible.extend(self.credentials
-            .iter()
-            .enumerate()
-            .filter_map(|(ix, cred)| (!self.hidden_in_simple.contains(&cred.id)).then_some(ix)));
-    }
-
-    fn handle_simple_key(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if !self.focus_handle.is_focused(window) {
-            return false;
-        }
-        let key = event.keystroke.key.as_str();
-        if !matches!(key, "enter" | "arrowup" | "arrowdown") {
-            return false;
-        }
-        let visible = &self.simple_visible;
-        if visible.is_empty() {
-            return false;
-        }
-        let current = visible
-            .iter()
-            .position(|&ix| Some(&self.credentials[ix].id) == self.simple_selection.as_ref())
-            .unwrap_or(0);
-        if key == "enter" {
-            if !event.is_held {
-                self.open_or_login(self.credentials[visible[current]].id.clone(), window, cx);
-            }
-        } else {
-            let next = if key == "arrowup" {
-                current.saturating_sub(1)
-            } else {
-                (current + 1).min(visible.len() - 1)
-            };
-            self.simple_selection = Some(self.credentials[visible[next]].id.clone());
-            self.simple_scroll
-                .scroll_to_item(next, ScrollStrategy::Nearest);
-            cx.notify();
-        }
-        cx.stop_propagation();
-        true
     }
 
     fn render_first_run(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -990,105 +824,6 @@ impl MainPage {
             .into_any_element()
     }
 
-    fn render_simple(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let visible = &self.simple_visible;
-        if !visible
-            .iter()
-            .any(|&ix| Some(&self.credentials[ix].id) == self.simple_selection.as_ref())
-        {
-            self.simple_selection = visible.first().map(|&ix| self.credentials[ix].id.clone());
-        }
-        let root = v_flex()
-            .id("simple-workspace")
-            .absolute()
-            .inset_0()
-            .bg(cx.theme().popover)
-            .min_h_0()
-            .items_stretch()
-            .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(Self::handle_key_down));
-        if visible.is_empty() {
-            let all_archived = self.credentials.is_empty() && self.has_archived_connections;
-            return root
-                .child(
-                    v_flex()
-                        .p_5()
-                        .gap_3()
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(if all_archived {
-                                    t("所有连接均已归档，可在「分组管理」恢复。")
-                                } else {
-                                    t("精简模式没有可见连接")
-                                }),
-                        )
-                        .child(
-                            Button::new("simple-show-connections")
-                                .outline()
-                                .label(if all_archived { t("分组管理") } else { t("选择要显示的连接") })
-                                .on_click(move |_, window, cx| {
-                                    if all_archived {
-                                        super::request_open_group_manager(window, cx);
-                                    } else {
-                                        super::request_full_mode(window, cx);
-                                    }
-                                }),
-                        ),
-                )
-                .into_any_element();
-        }
-        let page = cx.entity();
-        let count = visible.len();
-        root.pt_4()
-            .child(
-                uniform_list("simple-rows", count, move |range, _, cx| {
-                    let state = page.read(cx);
-                    let weak = page.downgrade();
-                    range
-                        .filter_map(|ix| state.credentials.get(*state.simple_visible.get(ix)?))
-                        .map(|cred| {
-                            div()
-                                .w_full()
-                                .px_4()
-                                .pb_2()
-                                .child(render_simple_row(
-                                    cred,
-                                    state.simple_selection.as_ref() == Some(&cred.id),
-                                    state.logging_in,
-                                    state.logging_in_id.as_deref() == Some(cred.id.as_str()),
-                                    &weak,
-                                    cx,
-                                ))
-                                .into_any_element()
-                        })
-                        .collect()
-                })
-                .track_scroll(&self.simple_scroll)
-                .w_full()
-                .flex_1()
-                .min_h_0(),
-            )
-            .child(
-                h_flex()
-                    .flex_none()
-                    .px_4()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().secondary)
-                    .text_size(px(12.))
-                    .text_color(cx.theme().muted_foreground)
-                    .child(if self.saving_list_change {
-                        t("正在保存…")
-                    } else {
-                        t("双击系统登录")
-                    }),
-            )
-            .vertical_scrollbar(&self.simple_scroll)
-            .into_any_element()
-    }
-
     /// 切换收藏
     pub fn toggle_favorite(
         &mut self,
@@ -1151,6 +886,47 @@ impl MainPage {
         .detach();
     }
 
+    fn reorder_group(
+        &mut self, source: String, target: String, after: bool, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if self.saving_list_change {
+            return;
+        }
+        self.saving_list_change = true;
+        cx.notify();
+        let store = AppState::global(cx).store.clone();
+        cx.spawn_in(window, async move |this, window| {
+            let result = window.background_executor().spawn(async move {
+                cred_cmd::move_business_group(&store, &source, &target, after)
+            }).await;
+            _ = this.update_in(window, |page, window, cx| {
+                page.saving_list_change = false;
+                match result {
+                    Ok(Some(change)) => {
+                        let weak = cx.weak_entity();
+                        window.push_notification(Notification::new().title(t("已更新分组顺序"))
+                            .action(move |_, _, _| {
+                                let change = change.clone();
+                                let weak = weak.clone();
+                                Button::new("undo-group-order").ghost().small().label(t("撤销"))
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(page) = weak.upgrade() {
+                                            let change = change.clone();
+                                            page.update(cx, |page, cx| page.save_list_change(window, cx,
+                                                "撤销排序失败", move |store| cred_cmd::undo_group_order(store, change)));
+                                        }
+                                    })
+                            }), cx);
+                    }
+                    Ok(None) => {}
+                    Err(error) => super::show_operation_error(window, cx, t("调整分组顺序失败"),
+                        error.to_string(), t("请检查数据目录后重试。")),
+                }
+                page.refresh(cx);
+            });
+        }).detach();
+    }
+
     /// 打开编辑表单（右侧面板，内部滚动，小窗口不丢底栏）
     pub fn open_edit(&mut self, cred_id: String, window: &mut Window, cx: &mut Context<Self>) {
         crate::ui::open_credential_panel(Some(cred_id), window, cx);
@@ -1184,6 +960,7 @@ impl MainPage {
         c.favorite_order = None;
         // 自动执行脚本指针同理：两个凭据挂同一个脚本文件不符合直觉
         c.script_path = None;
+        c.script_storage_group = None;
         // 解密原密码为明文，交由 add_credential 重新加密
         if !c.encrypted_password.is_empty() {
             match sap_backend::storage::decrypt_credential_password(
@@ -1487,27 +1264,96 @@ impl MainPage {
     }
 
     /// 批量移动到分组
-    pub fn batch_move(&mut self, group_id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let ids = self.selected_ids();
-        if ids.is_empty() {
+    fn batch_move(&mut self, target: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_to_group(self.selected_ids(), target, window, cx);
+    }
+
+    pub(super) fn move_to_group(
+        &mut self, ids: Vec<String>, target: Option<String>, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if ids.is_empty() || self.saving_list_change {
             return;
         }
+        let target_name = business_group(&self.groups, target.as_deref())
+            .map_or_else(|| t("未分组").to_owned(), |g| g.group_name.clone());
+        self.saving_list_change = true;
+        cx.notify();
         let store = AppState::global(cx).store.clone();
-        // 空分组 ID → 默认分组
-        let target = if group_id.is_empty() {
-            let s = store.lock();
-            sap_backend::storage::get_default_group_id(&s).unwrap_or_else(|| group_id.clone())
-        } else {
-            group_id
-        };
-        match cred_cmd::batch_move_to_group(&store, ids, target) {
-            Ok(n) => {
-                window.push_notification(tf("已移动 {n} 个凭据", &[&n.to_string()]), cx);
-                self.clear_selection(cx);
-                self.refresh(cx);
-            }
-            Err(e) => window.push_notification(tf("移动失败：{e}", &[&e.to_string()]), cx),
+        cx.spawn_in(window, async move |this, window| {
+            let result = window.background_executor()
+                .spawn(async move { cred_cmd::batch_move_to_group(&store, ids, target) }).await;
+            _ = this.update_in(window, |page, window, cx| {
+                page.saving_list_change = false;
+                match result {
+                    Ok(moves) if !moves.is_empty() => {
+                        let title = tf("已将 {n} 条连接移至「{group}」", &[&moves.len().to_string(), &target_name]);
+                        let weak = cx.weak_entity();
+                        window.push_notification(Notification::new().title(title).action(move |_, _, _| {
+                            let moves = moves.clone();
+                            let weak = weak.clone();
+                            Button::new("undo-group-move").ghost().small().label(t("撤销"))
+                                .on_click(move |_, window, cx| {
+                                    if let Some(page) = weak.upgrade() {
+                                        let moves = moves.clone();
+                                        page.update(cx, |page, cx| page.save_list_change(window, cx,
+                                            "撤销移动失败", move |store| cred_cmd::undo_group_moves(store, moves)));
+                                    }
+                                })
+                        }), cx);
+                        page.clear_selection(cx);
+                    }
+                    Ok(_) => {}
+                    Err(error) => super::show_operation_error(window, cx, t("移动连接失败"),
+                        error.to_string(), t("请确认连接和目标分组仍可用后重试。")),
+                }
+                page.refresh(cx);
+            });
+        }).detach();
+    }
+
+    pub(super) fn move_targets(&self) -> impl Iterator<Item = (Option<String>, String)> + '_ {
+        self.groups.iter().filter(|g| g.is_business_group())
+            .map(|g| (Some(g.id.clone()), g.group_name.clone()))
+            .chain(std::iter::once((None, t("未分组").to_owned())))
+    }
+
+    pub(super) fn open_move_dialog(
+        &mut self, id: String, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if self.saving_list_change {
+            return;
         }
+        let Some(cred) = self.credentials.iter().find(|cred| cred.id == id) else { return; };
+        let current = business_group(&self.groups, cred.group_id.as_deref()).map(|g| g.id.clone());
+        let name = cred.display_name.as_ref().filter(|name| !name.is_empty())
+            .unwrap_or(&cred.connection_id).clone();
+        let targets: Vec<_> = self.move_targets().collect();
+        let weak = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let weak = weak.clone();
+            let id = id.clone();
+            let current = current.clone();
+            let targets = targets.clone();
+            let name = name.clone();
+            dialog.title(t("移至分组")).min_w(px(320.)).on_ok(|_, _, _| false).content(move |content, _, cx| {
+                content.child(v_flex().gap_2().child(div().truncate().child(name.clone()))
+                    .child(v_flex().id("move-connection-targets").max_h(px(280.)).overflow_y_scroll()
+                        .gap_1().children(targets.iter().enumerate().map(|(index, (target, label))| {
+                            let weak = weak.clone();
+                            let id = id.clone();
+                            let target = target.clone();
+                            Button::new(("move-connection-target", index)).secondary().w_full()
+                                .label(label.clone()).disabled(target == current)
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    if let Some(page) = weak.upgrade() {
+                                        page.update(cx, |page, cx| page.move_to_group(
+                                            vec![id.clone()], target.clone(), window, cx));
+                                    }
+                                })
+                        }))).text_color(cx.theme().foreground))
+            })
+        });
     }
 
     /// 批量设置登录语言（ZH / EN / JA）
@@ -1622,485 +1468,244 @@ impl MainPage {
 
     // === 渲染 ===
 
-    /// 当前选中分组的显示名
     fn current_group_label(&self) -> String {
         match self.selected_group.as_deref() {
-            None => t("全部").to_string(),
-            Some("favorites") => t("收藏").to_string(),
-            Some("recent") => t("最近登录").to_string(),
-            Some(gid) => self
-                .groups
-                .iter()
-                .find(|g| g.id == gid)
-                .map(group_display_name)
-                .unwrap_or_else(|| t("全部").to_string()),
+            None => t("全部分组").to_owned(),
+            Some("favorites") => t("收藏").to_owned(),
+            Some("recent") => t("最近使用").to_owned(),
+            Some(UNGROUPED) => t("未分组").to_owned(),
+            id => business_group(&self.groups, id)
+                .map_or_else(|| t("全部分组").to_owned(), |g| g.group_name.clone()),
         }
     }
 
-    /// 分组下拉：Popover 自绘弹层
-    ///
-    /// 结构：顶部固定项（全部/收藏）+ 系统分组分区 + 自定义分组分区，
-    /// 分区头可点击折叠（状态存 MainPage，会话内记忆）；每项带数量徽标。
-    /// 宽窗的管理入口位于侧栏，窄窗将入口放入此弹层。触发器 flex_1 与搜索框等宽；
-    /// 弹层 TopLeft 向下展开，顶端低于分组行（同 Tauri 版）。
-    /// 弹层宽度跟随触发器：容器 on_prepaint 实测宽度存 group_pop_width
-    /// （每帧更新、不 notify 防循环），content 闭包读取后设 panel 宽
-    /// （同 gpui-kit Select 的 menu_width=Auto 机制），下限 220px 兜底。
-    fn render_group_select(&self, show_manage: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let trigger_watcher = cx.entity();
-        let weak = cx.entity().downgrade();
-
-        // 触发器标签：过长分组名截断（按钮不自动截断）
-        let current_label = self.current_group_label();
-        let short_label = if current_label.chars().count() > 12 {
-            let s: String = current_label.chars().take(12).collect();
-            format!("{s}…")
-        } else {
-            current_label.clone()
-        };
-        let trigger_label = format!("{short_label} · {}", self.filtered.len());
-
-        div()
-            .flex_1()
-            .min_w_0()
-            .overflow_hidden()
-            .rounded(px(super::tokens::R_INNER))
-            .on_prepaint(move |bounds, _, cx| {
-                trigger_watcher.update(cx, |page, _| {
-                    page.group_pop_width = f32::from(bounds.size.width);
-                });
-            })
-            .child(
-                Popover::new("group-popover")
-                    // 抵消 popover_style 自带 p_3（左右共 24px+边框），否则弹层
-                    // 总宽 = panel 宽 + 26px，比触发器宽出一截
-                    .p_0()
-                    .anchor(Anchor::TopLeft)
-                    .trigger(
-                        Button::new("group-select-trigger")
-                            .secondary()
-                            .small()
-                            .icon(IconName::FolderInput)
-                            .dropdown_caret(true)
-                            .label(trigger_label)
-                            .tooltip(t("分组筛选"))
-                            .w_full(),
-                    )
-                    .content(move |_, _, cx| {
-                        let pop_state = cx.entity();
-                        let weak = weak.clone();
-                        let Some(page) = weak.upgrade() else {
-                            return div().into_any_element();
-                        };
-                        let (hover_bg, muted, primary) = {
-                            let th = cx.theme();
-                            (th.secondary, th.muted_foreground, th.primary)
-                        };
-
-                        // 读取 MainPage 当前状态（作用域结束只保留计算结果）
-                        struct Row {
-                            id: String,
-                            name: String,
-                            count: usize,
-                        }
-                        let (
-                            sel,
-                            all_count,
-                            fav_count,
-                            recent_count,
-                            sys_rows,
-                            custom_rows,
-                            collapsed_system,
-                            collapsed_custom,
-                            pop_w,
-                        ) = {
-                            let p = page.read(cx);
-                            let mut by_env = HashMap::new();
-                            let mut by_group = HashMap::new();
-                            let mut fav_count = 0;
-                            let mut recent_count = 0;
-                            for cred in &p.credentials {
-                                *by_env.entry(cred.environment.as_str()).or_insert(0) += 1;
-                                if let Some(group_id) = cred.group_id.as_deref() {
-                                    *by_group.entry(group_id).or_insert(0) += 1;
-                                }
-                                fav_count += usize::from(cred.is_favorite);
-                                recent_count += usize::from(within_recent_days(cred, p.recent_days));
-                            }
-                            let row = |g: &Group| Row {
-                                id: g.id.clone(),
-                                name: group_display_name(g),
-                                count: if let Some(env) = system_group_env(&g.id) {
-                                    by_env.get(env).copied().unwrap_or(0)
-                                } else if p.default_group_id.as_deref() == Some(g.id.as_str()) {
-                                    p.credentials.len()
-                                } else {
-                                    by_group.get(g.id.as_str()).copied().unwrap_or(0)
-                                },
-                            };
-                            (
-                                p.selected_group.clone(),
-                                p.credentials.len(),
-                                fav_count,
-                                recent_count,
-                                p.groups
-                                    .iter()
-                                    .filter(|g| g.is_system || g.is_default)
-                                    .map(row)
-                                    .collect::<Vec<Row>>(),
-                                p.groups
-                                    .iter()
-                                    .filter(|g| !g.is_system && !g.is_default)
-                                    .map(row)
-                                    .collect::<Vec<Row>>(),
-                                p.collapsed_system,
-                                p.collapsed_custom,
-                                p.group_pop_width.max(220.0),
-                            )
-                        };
-
-                        // 弹层面板：与触发器同宽（实测宽度，下限 220px 兜底）；
-                        // px_1 给 hover 行留 4px 边距（外层 p_3 已被 p_0 抵消）；
-                        // 可滚动（分组多时不撑爆窗口）+ 滚动条指示
-                        let gm_scroll = page.read(cx).group_menu_scroll.clone();
-                        // 滚动条姿势与凭据列表一致：overlay 挂不滚动的外层锚，
-                        // 滚动的是内容容器（挂自身会随内容一起位移）
-                        let mut panel = v_flex()
-                            .id("group-menu")
-                            .w(px(pop_w))
-                            .px_1()
-                            .max_h(px(420.))
-                            .overflow_y_scroll()
-                            .track_scroll(&gm_scroll)
-                            .py_1();
-
-                        // 顶部固定项：全部 / 收藏（点击选中并关闭弹层）
-                        panel = panel.child(group_menu_row(
-                            "group-item-all".into(),
-                            t("全部").to_string(),
-                            all_count,
-                            sel.is_none(),
-                            {
-                                let weak = weak.clone();
-                                let pop = pop_state.clone();
-                                move |_, window, cx| {
-                                    let _ = weak.update(cx, |page, cx| {
-                                        page.selected_group = None;
-                                        page.refilter();
-                                        cx.notify();
-                                    });
-                                    pop.update(cx, |s, cx| s.dismiss(window, cx));
-                                }
-                            },
-                            hover_bg,
-                            muted,
-                            primary,
-                        ));
-                        panel = panel.child(group_menu_row(
-                            "group-item-fav".into(),
-                            t("收藏").to_string(),
-                            fav_count,
-                            sel.as_deref() == Some("favorites"),
-                            {
-                                let weak = weak.clone();
-                                let pop = pop_state.clone();
-                                move |_, window, cx| {
-                                    let _ = weak.update(cx, |page, cx| {
-                                        page.selected_group = Some("favorites".to_string());
-                                        page.refilter();
-                                        cx.notify();
-                                    });
-                                    pop.update(cx, |s, cx| s.dismiss(window, cx));
-                                }
-                            },
-                            hover_bg,
-                            muted,
-                            primary,
-                        ));
-                        // B 入口：「最近登录」虚拟分组（跨自建分组，仅 N 天内登录过的）
-                        panel = panel.child(group_menu_row(
-                            "group-item-recent".into(),
-                            t("最近登录").to_string(),
-                            recent_count,
-                            sel.as_deref() == Some("recent"),
-                            {
-                                let weak = weak.clone();
-                                let pop = pop_state.clone();
-                                move |_, window, cx| {
-                                    let _ = weak.update(cx, |page, cx| {
-                                        page.selected_group = Some("recent".to_string());
-                                        page.refilter();
-                                        cx.notify();
-                                    });
-                                    pop.update(cx, |s, cx| s.dismiss(window, cx));
-                                }
-                            },
-                            hover_bg,
-                            muted,
-                            primary,
-                        ));
-
-                        // 系统分组分区（头可折叠，点击不关闭弹层）
-                        panel = panel.child(group_menu_section(
-                            "group-sec-system",
-                            t("系统分组").to_string(),
-                            collapsed_system,
-                            {
-                                let weak = weak.clone();
-                                move |_, _, cx| {
-                                    let _ = weak.update(cx, |page, cx| {
-                                        page.collapsed_system = !page.collapsed_system;
-                                        cx.notify();
-                                    });
-                                }
-                            },
-                            hover_bg,
-                            muted,
-                        ));
-                        if !collapsed_system {
-                            for g in &sys_rows {
-                                panel = panel.child(group_menu_row(
-                                    format!("group-item-{}", g.id),
-                                    g.name.clone(),
-                                    g.count,
-                                    sel.as_deref() == Some(g.id.as_str()),
-                                    {
-                                        let weak = weak.clone();
-                                        let pop = pop_state.clone();
-                                        let gid = g.id.clone();
-                                        move |_, window, cx| {
-                                            let _ = weak.update(cx, |page, cx| {
-                                                page.selected_group = Some(gid.clone());
-                                                page.refilter();
-                                                cx.notify();
-                                            });
-                                            pop.update(cx, |s, cx| s.dismiss(window, cx));
-                                        }
-                                    },
-                                    hover_bg,
-                                    muted,
-                                    primary,
-                                ));
-                            }
-                        }
-
-                        // 自定义分组分区（头可折叠）
-                        panel = panel.child(group_menu_section(
-                            "group-sec-custom",
-                            t("自定义分组").to_string(),
-                            collapsed_custom,
-                            {
-                                let weak = weak.clone();
-                                move |_, _, cx| {
-                                    let _ = weak.update(cx, |page, cx| {
-                                        page.collapsed_custom = !page.collapsed_custom;
-                                        cx.notify();
-                                    });
-                                }
-                            },
-                            hover_bg,
-                            muted,
-                        ));
-                        if collapsed_custom {
-                            // 折叠时不渲染条目
-                        } else if custom_rows.is_empty() {
-                            panel = panel.child(
-                                div()
-                                    .px_2()
-                                    .py_1()
-                                    .pl(px(22.))
-                                    .text_size(px(super::tokens::TS_XS))
-                                    .text_color(muted)
-                                    .child(t("暂无自定义分组")),
-                            );
-                        } else {
-                            for g in &custom_rows {
-                                panel = panel.child(group_menu_row(
-                                    format!("group-item-{}", g.id),
-                                    g.name.clone(),
-                                    g.count,
-                                    sel.as_deref() == Some(g.id.as_str()),
-                                    {
-                                        let weak = weak.clone();
-                                        let pop = pop_state.clone();
-                                        let gid = g.id.clone();
-                                        move |_, window, cx| {
-                                            let _ = weak.update(cx, |page, cx| {
-                                                page.selected_group = Some(gid.clone());
-                                                page.refilter();
-                                                cx.notify();
-                                            });
-                                            pop.update(cx, |s, cx| s.dismiss(window, cx));
-                                        }
-                                    },
-                                    hover_bg,
-                                    muted,
-                                    primary,
-                                ));
-                            }
-                        }
-
-                        if show_manage {
-                            let pop = pop_state.clone();
-                            panel = panel.child(Button::new("group-menu-manage")
-                                .ghost().label(t("管理分组"))
-                                .on_click(move |_, window, cx| {
-                                    pop.update(cx, |state, cx| state.dismiss(window, cx));
-                                    super::request_open_group_manager(window, cx);
-                                }));
-                        }
-                        // 外层锚容器：不滚动，承载滚动条 overlay（inset_0 = 可视区）
-                        v_flex()
-                            .relative()
-                            .vertical_scrollbar(&gm_scroll)
-                            .child(panel)
-                            .into_any_element()
-                    }),
-            )
+    fn render_connection(&self, ix: usize, wide: bool, show_group: bool, cx: &App, weak: &WeakEntity<Self>) -> AnyElement {
+        let cred = self.filtered_credential(ix).expect("filtered connection index");
+        credential_card::render_card(
+            cred, ix, self.selected.contains(&cred.id), self.pinned.contains(&cred.id),
+            wide, self.compact_mode, self.copied_id.as_deref() == Some(cred.id.as_str()),
+            !self.hidden_in_quick_login.contains(&cred.id), self.saving_list_change,
+            self.logging_in_id.as_deref(), business_group(&self.groups, cred.group_id.as_deref()),
+            show_group, weak, cx,
+        ).into_any_element()
     }
 
-    fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let mut sidebar = v_flex()
-            .id("connections-sidebar")
-            .debug_selector(|| "connections-sidebar".into())
-            .w(px(SIDEBAR_WIDTH))
-            .flex_none()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px_3()
-            .py_4()
-            .gap_1()
-            .bg(cx.theme().sidebar)
-            .border_r_1()
-            .border_color(cx.theme().border);
-
-        let selected_group = self.selected_group.as_deref();
+    fn render_sidebar(&self, overlay: bool, cx: &mut Context<Self>) -> AnyElement {
+        let selected = self.selected_group.as_deref();
+        let mut counts = HashMap::new();
         let mut favorites = 0;
         let mut recent = 0;
-        let mut by_env = HashMap::new();
         for cred in &self.credentials {
             favorites += usize::from(cred.is_favorite);
             recent += usize::from(within_recent_days(cred, self.recent_days));
-            if credential_in_group(
-                cred, selected_group, self.default_group_id.as_deref(), self.recent_days,
-            ) {
-                *by_env.entry(cred.environment.as_str()).or_insert(0) += 1;
-            }
+            let group = business_group(&self.groups, cred.group_id.as_deref());
+            *counts.entry(group.map_or(UNGROUPED, |g| g.id.as_str())).or_insert(0) += 1;
         }
-        let groups = [
-            (None, t("全部连接"), IconName::Layers, self.credentials.len()),
+        let weak = cx.weak_entity();
+        let mut list = v_flex().id("connection-group-list").flex_1().min_h_0().overflow_y_scroll().gap_1();
+        for (id, label, icon, count) in [
             (Some("favorites"), t("收藏"), IconName::Star, favorites),
             (Some("recent"), t("最近使用"), IconName::Clock, recent),
-        ];
-        for (id, label, icon, count) in groups {
-            let active = self.selected_group.as_deref() == id;
-            sidebar = sidebar.child(
-                self.nav_row(id.unwrap_or("all"), label, Some(icon), count, active, window, cx)
-                    .on_click(cx.listener(move |page, _, _, cx| {
-                        page.selected_group = id.map(str::to_owned);
-                        page.env_filter = None;
-                        page.refilter();
+        ] {
+            list = list.child(self.nav_row(id, label.to_owned(), icon, count, selected == id, cx));
+        }
+        let create_page = weak.clone();
+        let menu_page = weak.clone();
+        list = list.child(h_flex().id("business-groups-heading").mt_2().pt_2().border_t_1().border_color(cx.theme().border)
+            .debug_selector(|| "business-groups-heading".into())
+            .justify_between().px_1().gap_1()
+            .context_menu(move |menu, _, _| menu.item(new_group_menu_item(menu_page.clone())))
+            .child(div().text_size(px(tokens::TS_SM)).font_weight(FontWeight::SEMIBOLD)
+                .text_color(cx.theme().muted_foreground).child(t("业务分组")))
+            .child(Button::new("sidebar-new-group").ghost().small().icon(IconName::Plus)
+                .debug_selector(|| "sidebar-new-group".into())
+                .label(t("新建")).on_click(move |_, window, cx| {
+                    super::group_manager::open_create_group_dialog(create_page.clone(), window, cx);
+                })))
+            .child(self.nav_row(None, t("全部分组").to_owned(), IconName::Layers,
+                self.credentials.len(), selected.is_none(), cx)
+                .context_menu({
+                    let weak = weak.clone();
+                    move |menu, _, _| menu.item(new_group_menu_item(weak.clone()))
+                }));
+        for (target, name) in self.move_targets() {
+            let id = target.as_deref().unwrap_or(UNGROUPED);
+            let count = counts.get(id).copied().unwrap_or(0);
+            let row = self.nav_row(Some(id), name.clone(), IconName::FolderInput, count, selected == Some(id), cx);
+            let menu_target = target.clone();
+            let menu_name = name.clone();
+            let move_page = weak.clone();
+            let hover_target = target.clone();
+            let group_target = target.clone();
+            let primary = cx.theme().primary;
+            let highlight = cx.theme().list_active;
+            let can_move = !self.saving_list_change;
+            let row = row.when(can_move, |row| row
+                .when_some(group_target, |row, id| {
+                    let drop_id = id.clone();
+                    let hover_id = id.clone();
+                    let reorder_page = weak.clone();
+                    let drag_id = format!("group-reorder-{id}");
+                    let center = Rc::new(Cell::new(px(0.)));
+                    let hover_center = center.clone();
+                    let measure = center.clone();
+                    row.relative().child(canvas(move |bounds, _, _| measure.set(bounds.center().y), |_, _, _, _| {})
+                        .absolute().inset_0())
+                        .child(h_flex().id(SharedString::from(drag_id.clone()))
+                        .debug_selector(move || drag_id.clone().into())
+                        .flex_none().size(px(24.)).justify_center().cursor_grab()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(Icon::new(IconName::GripVertical).size_4())
+                        .on_drag(GroupDrag { id, name }, |drag, _, _, cx| cx.new(|_| drag.clone())))
+                        .drag_over::<GroupDrag>(move |style, drag, window, _| {
+                            if drag.id == hover_id { return style; }
+                            let style = style.border_0().border_color(primary);
+                            if window.mouse_position().y >= hover_center.get() {
+                                style.border_b_2()
+                            } else {
+                                style.border_t_2()
+                            }
+                        })
+                        .on_drop::<GroupDrag>(move |drag, window, cx| {
+                            if drag.id == drop_id { return; }
+                            if let Some(page) = reorder_page.upgrade() {
+                                let source = drag.id.clone();
+                                let target = drop_id.clone();
+                                let after = window.mouse_position().y >= center.get();
+                                page.update(cx, |page, cx| page.reorder_group(source, target, after, window, cx));
+                            }
+                        })
+                })
+                .drag_over::<ConnectionDrag>(move |style, drag, _, _| {
+                    if drag.group == hover_target { style } else { style.bg(highlight).border_color(primary) }
+                })
+                .on_drop::<ConnectionDrag>(move |drag, window, cx| {
+                    if drag.group == target { return; }
+                    if let Some(page) = move_page.upgrade() {
+                        page.update(cx, |page, cx| page.move_to_group(
+                            vec![drag.id.clone()], target.clone(), window, cx));
+                    }
+                }));
+            list = if let Some(id) = menu_target {
+                let page = weak.clone();
+                list.child(row.context_menu(move |menu, _, cx| {
+                    let is_default = AppState::global(cx).store.lock().settings.default_group == id;
+                    super::group_manager::group_menu_items(page.clone(), id.clone(), menu_name.clone(), count, is_default)
+                        .into_iter()
+                        .fold(menu, |menu, item| menu.item(item))
+                }))
+            } else {
+                list.child(row)
+            };
+        }
+        if !self.archived_groups.is_empty() {
+            list = list.child(div().mt_2().pt_2().border_t_1().border_color(cx.theme().border).child(
+                Button::new("sidebar-archived-groups").ghost().small()
+                    .debug_selector(|| "sidebar-archived-groups".into())
+                    .icon(if self.show_archived_groups { IconName::ChevronDown } else { IconName::ChevronRight })
+                    .label(tf("已归档（{}）", &[&self.archived_groups.len().to_string()]))
+                    .on_click(cx.listener(|page, _, _, cx| {
+                        page.show_archived_groups = !page.show_archived_groups;
                         cx.notify();
                     })),
-            );
+            )).when(self.show_archived_groups, |list| list.children(self.archived_groups.iter().map(|group| {
+                let group_id = group.id.clone();
+                let page = weak.clone();
+                let restore_id = format!("sidebar-restore-{group_id}");
+                h_flex().px_2().gap_1()
+                    .child(div().flex_1().min_w_0().truncate().text_color(cx.theme().muted_foreground)
+                        .child(group.group_name.clone()))
+                    .child(Button::new(restore_id).ghost().small().label(t("恢复"))
+                        .on_click(move |_, window, cx| {
+                            super::group_manager::change_archive_state(&page, &group_id, false, window, cx);
+                        }))
+            })));
         }
-        sidebar = sidebar.child(
-            div().mt_3().mb_1().px_2().text_size(px(tokens::TS_BASE))
-                .text_color(cx.theme().muted_foreground).child(t("环境")),
-        );
-        // 环境是分组之上的二次筛选，数量按当前分组统计。
-        for (env, label) in environment_choices() {
-            let count = by_env.get(env).copied().unwrap_or(0);
-            let active = self.env_filter.as_deref() == Some(env);
-            sidebar = sidebar.child(
-                self.nav_row(env, label, None, count, active, window, cx)
-                    .on_click(cx.listener(move |page, _, _, cx| {
-                        page.env_filter = (!active).then(|| env.to_owned());
-                        page.refilter();
+        v_flex().id("connections-sidebar").debug_selector(|| "connections-sidebar".into())
+            .w(px(SIDEBAR_WIDTH)).flex_none().min_h_0().px_3().py_3().gap_2()
+            .bg(cx.theme().sidebar).border_r_1().border_color(cx.theme().border)
+            .when(overlay, |sidebar| sidebar.h_full().occlude().child(
+                Button::new("close-group-sidebar").ghost().small().icon(IconName::PanelLeftClose)
+                    .label(t("收起分组")).on_click(cx.listener(|page, _, window, cx| {
+                        page.sidebar_open = false;
+                        page.focus_handle.focus(window, cx);
                         cx.notify();
-                    })),
-            );
-        }
-        sidebar
-            .child(div().mt_3().flex_none().w_full().flex().child(self.render_group_select(false, cx)))
-            .child(Button::new("sidebar-manage-groups").ghost().icon(IconName::FolderInput)
-                .label(t("管理分组"))
-                .on_click(|_, window, cx| super::request_open_group_manager(window, cx)))
+                    }))))
+            .child(list)
             .into_any_element()
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn nav_row(
-        &self,
-        key: &'static str,
-        label: &'static str,
-        icon: Option<IconName>,
-        count: usize,
-        active: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        &self, id: Option<&str>, label: String, icon: IconName, count: usize,
+        active: bool, cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let focus = window.use_keyed_state(
-            SharedString::from(format!("sidebar-focus-{key}")), cx,
-            |_, cx| cx.focus_handle().tab_stop(true),
-        ).read(cx).clone();
+        let group = id.map(str::to_owned);
+        let key = match id { None => "all", Some(UNGROUPED) => "ungrouped", Some(id) => id };
+        let selector = format!("sidebar-{key}");
         let hover_bg = cx.theme().popover;
-        let marker = match icon {
-            Some(icon) => Icon::new(icon).size_4().into_any_element(),
-            None => h_flex().w_4().justify_center().child(
-                div().size(px(8.)).rounded_full().bg(tokens::env_dot_color(key)),
-            ).into_any_element(),
-        };
-        h_flex()
-            .id(SharedString::from(format!("sidebar-{key}")))
-            .debug_selector(move || format!("sidebar-{key}").into())
-            .track_focus(&focus)
-            .flex_none()
-            .h(px(36.))
-            .px_2()
-            .gap_2()
-            .rounded(cx.theme().radius)
-            .cursor_pointer()
-            .text_size(px(tokens::TS_MD))
-            .when(active, |row| row.bg(cx.theme().list_active)
+        h_flex().id(SharedString::from(selector.clone())).debug_selector(move || selector.clone().into())
+            .focusable().tab_stop(true).flex_none().h(px(35.)).px_2().gap_2().rounded(cx.theme().radius)
+            .border_1().border_color(gpui_kit::transparent_black())
+            .cursor_pointer().text_size(px(tokens::TS_MD))
+            .when(active, |row| row.bg(cx.theme().list_active).border_color(cx.theme().list_active_border)
                 .font_weight(FontWeight::SEMIBOLD))
             .when(!active, |row| row.hover(move |style| style.bg(hover_bg)))
-            .when(focus.is_focused(window), |row| row.focus_ring_style(window, cx))
-            .child(marker)
+            .on_click(cx.listener(move |page, _, _, cx| page.select_group(group.clone(), cx)))
+            .child(Icon::new(icon).size_4().flex_none())
             .child(div().flex_1().min_w_0().truncate().child(label))
-            .child(div().text_size(px(tokens::TS_BASE))
-                .text_color(cx.theme().muted_foreground).child(count.to_string()))
+            .child(div().text_size(px(tokens::TS_BASE)).text_color(cx.theme().muted_foreground)
+                .child(count.to_string()))
     }
 
-    fn environment_menu(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let selected = self.env_filter.clone();
-        let weak = cx.weak_entity();
-        let label = selected.as_deref().map(|env| {
-            credential_card::env_label(env).unwrap_or_else(|| t("未分类"))
-        }).unwrap_or_else(|| t("全部环境"));
-        Button::new("environment-menu").secondary().small().label(label).dropdown_caret(true)
-            .dropdown_menu(move |mut menu, _, _| {
-                let choices = std::iter::once((None, t("全部环境"))).chain(
-                    environment_choices().into_iter().map(|(key, title)| (Some(key), title)),
+    fn render_environment_filter(&self, wide: bool, cx: &Context<Self>) -> AnyElement {
+        let selected = self.env_filter.as_deref();
+        let choices = std::iter::once((None, t("全部环境")))
+            .chain(environment_choices().into_iter().map(|(key, title)| (Some(key), title)));
+        if !wide {
+            let label = choices.clone().find(|(key, _)| *key == selected).map_or(t("全部环境"), |(_, label)| label);
+            let selected = self.env_filter.clone();
+            let weak = cx.weak_entity();
+            return Button::new("environment-menu").secondary().small().accessibility_label(label)
+                .child(environment_filter_label(selected.as_deref(), label, cx)).dropdown_caret(true)
+                .dropdown_menu(move |mut menu, _, _| {
+                    for (key, title) in choices.clone() {
+                        let page = weak.clone();
+                        menu = menu.item(PopupMenuItem::element(move |_, cx| environment_filter_label(key, title, cx))
+                            .checked(key == selected.as_deref())
+                            .on_click(move |_, _, cx| {
+                                if let Some(page) = page.upgrade() {
+                                    page.update(cx, |page, cx| page.set_environment_filter(key, cx));
+                                }
+                            }));
+                    }
+                    menu
+                }).into_any_element();
+        }
+        h_flex().gap_1().child(div().mr_1().text_size(px(tokens::TS_SM))
+            .text_color(cx.theme().muted_foreground).child(t("环境")))
+            .children(choices.map(|(key, label)| {
+                let id = format!("environment-filter-{}", key.map_or("all", |env| if env.is_empty() { "uncategorized" } else { env }));
+                let active = selected == key;
+                let (background, foreground) = key.map_or_else(
+                    || (cx.theme().list_active, cx.theme().primary),
+                    |env| tokens::env_soft_colors(env, cx),
                 );
-                for (key, title) in choices {
-                    let page = weak.clone();
-                    menu = menu.item(PopupMenuItem::new(title).checked(key == selected.as_deref())
-                        .on_click(move |_, _, cx| {
-                            if let Some(page) = page.upgrade() {
-                                page.update(cx, |page, cx| {
-                                    page.env_filter = key.map(str::to_owned);
-                                    page.refilter();
-                                    cx.notify();
-                                });
-                            }
-                        }));
-                }
-                menu
-            })
+                Button::new(id.clone()).debug_selector(move || id.clone().into())
+                    .small().secondary().toggled(active).accessibility_label(label)
+                    .px_2().rounded(px(tokens::R_INNER)).bg(background).text_color(foreground)
+                    .border_1().border_color(if active { foreground } else { gpui_kit::transparent_black() })
+                    .when(active, |button| button.icon(IconName::Check))
+                    .label(label)
+                    .on_click(cx.listener(move |page, _, _, cx| page.set_environment_filter(key, cx)))
+            })).into_any_element()
     }
 
-    /// 排序下拉：默认 / 常用 / 最近登录 / 名称
+    fn set_environment_filter(&mut self, environment: Option<&str>, cx: &mut Context<Self>) {
+        self.env_filter = environment.map(str::to_owned);
+        self.refilter();
+        cx.notify();
+    }
+
     fn render_sort_select(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let current = self.sort_by;
         let weak = cx.entity().downgrade();
@@ -2337,7 +1942,7 @@ impl MainPage {
                     .child(
                         // 移动到分组（Popover 自绘弹层）：PopupMenu 无限高，分组多时
                         // 弹出菜单超出窗口下缘被裁切（用户反馈）→ Popover 固定宽 +
-                        // 限高 320px 滚动（同 render_group_select 成熟做法）；
+                        // 限高 320px 滚动；
                         // BottomRight 向上弹出（批量栏贴窗口底部，向下会出窗）
                         Popover::new("batch-move-popover")
                             .p_0()
@@ -2355,18 +1960,7 @@ impl MainPage {
                                 let Some(page) = weak.upgrade() else {
                                     return div().into_any_element();
                                 };
-                                // 每次渲染读取最新分组列表（首项 = 默认分组）
-                                let rows: Vec<(String, String)> = {
-                                    let p = page.read(cx);
-                                    let mut opts =
-                                        vec![("".to_string(), t("默认分组").to_string())];
-                                    for g in &p.groups {
-                                        if !g.is_system && !g.is_default {
-                                            opts.push((g.id.clone(), g.group_name.clone()));
-                                        }
-                                    }
-                                    opts
-                                };
+                                let rows: Vec<_> = page.read(cx).move_targets().collect();
                                 let hover_bg = cx.theme().secondary;
                                 let bm_scroll = page.read(cx).batch_move_scroll.clone();
                                 // 滚动条挂外层锚（与凭据列表一致），滚动容器不再自挂
@@ -2383,7 +1977,7 @@ impl MainPage {
                                     let pop = pop.clone();
                                     panel = panel.child(
                                         h_flex()
-                                            .id(format!("bm-row-{}", gid))
+                                            .id(format!("bm-row-{}", gid.as_deref().unwrap_or(UNGROUPED)))
                                             .items_center()
                                             .px_2()
                                             .py(px(6.))
@@ -2477,12 +2071,15 @@ impl MainPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let key: &str = event.keystroke.key.as_ref();
-        let mods = &event.keystroke.modifiers;
-        let simple = self.view_mode == ViewMode::Simple;
-        if simple && self.handle_simple_key(event, window, cx) {
+        if self.sidebar_open && event.keystroke.key == "escape" {
+            self.sidebar_open = false;
+            self.focus_handle.focus(window, cx);
+            cx.stop_propagation();
+            cx.notify();
             return;
         }
+        let key: &str = event.keystroke.key.as_ref();
+        let mods = &event.keystroke.modifiers;
         let is_searching = !self.search_query.is_empty();
 
         if mods.control && key == "n" {
@@ -2491,15 +2088,14 @@ impl MainPage {
         } else if mods.control && key == "k" {
             cx.stop_propagation();
             cx.dispatch_action(&crate::ui::OpenQuickLogin);
-        } else if !simple && mods.control && key == "f" {
+        } else if mods.control && key == "f" {
             cx.stop_propagation();
             let input = self.search_input.clone();
             input.update(cx, |s, cx| s.focus(window, cx));
         } else if mods.control && key == "l" {
             cx.stop_propagation();
             cx.dispatch_action(&crate::ui::LockApp);
-        } else if !simple
-            && key == "enter"
+        } else if key == "enter"
             && !event.is_held
             && !is_searching
             && self.selected.len() == 1
@@ -2509,7 +2105,7 @@ impl MainPage {
                 return;
             };
             self.login(id, window, cx);
-        } else if !simple && key == "arrowdown" && !is_searching && !self.filtered.is_empty() {
+        } else if key == "arrowdown" && !is_searching && !self.filtered.is_empty() {
             cx.stop_propagation();
             let cur = self.keyboard_selected_ix.unwrap_or(0);
             let next = (cur + 1).min(self.filtered.len() - 1);
@@ -2521,7 +2117,7 @@ impl MainPage {
                 self.keyboard_selected_ix = Some(next);
                 cx.notify();
             }
-        } else if !simple && key == "arrowup" && !is_searching && !self.filtered.is_empty() {
+        } else if key == "arrowup" && !is_searching && !self.filtered.is_empty() {
             cx.stop_propagation();
             let cur = self.keyboard_selected_ix.unwrap_or(0);
             let prev = cur.saturating_sub(1);
@@ -2545,17 +2141,14 @@ impl Focusable for MainPage {
 
 impl Render for MainPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // 视图切换和密度设置立即生效。后台持有存储锁时继续绘制已有快照。
+        // 密度设置立即生效。后台持有存储锁时继续绘制已有快照。
         if let Ok(store) = AppState::global(cx).store.try_lock() {
-            self.view_mode = store.settings.view_mode;
             self.compact_mode = store.settings.compact_mode;
         }
-        if self.credentials.is_empty() && !self.has_archived_connections && self.load_error.is_none() {
-            return self.render_first_run(cx);
-        }
-        if self.view_mode == ViewMode::Simple && self.load_error.is_none() {
-            return self.render_simple(cx);
-        }
+        let first_run = self.credentials.is_empty()
+            && !self.has_archived_connections
+            && self.archived_groups.is_empty()
+            && self.load_error.is_none();
         let count = self.filtered.len();
         let selected_count = self.selected.len();
         let is_searching = !self.search_query.is_empty();
@@ -2564,63 +2157,33 @@ impl Render for MainPage {
         let filter_active =
             is_searching || self.selected_group.is_some() || self.env_filter.is_some();
         let sidebar = window.viewport_size().width >= px(SIDEBAR_AT);
+        if sidebar { self.sidebar_open = false; }
         let wide = window.viewport_size().width >= px(610.);
-        let compact = self.compact_mode;
-        // 卡片列表（uniform_list 虚拟滚动）
-        let entity = cx.entity();
-        let list = uniform_list(
-            "cred-cards",
-            self.filtered.len(),
-            move |range, _window, cx| {
+        let show_group = window.viewport_size().width >= px(880.);
+        let show_onboarding = first_run
+            && !filter_active
+            && !self.groups.iter().any(Group::is_business_group);
+        let list = {
+            let entity = cx.entity();
+            uniform_list("cred-cards", count, move |range, _, cx| {
                 let page = entity.read(cx);
-                let weak = entity.clone().downgrade();
-                range
-                    .filter_map(|ix| {
-                        let cred = page.filtered_credential(ix)?;
-                        let is_selected = page.selected.contains(&cred.id);
-                        let is_pinned = page.pinned.contains(&cred.id);
-                        let just_copied = page.copied_id.as_deref() == Some(cred.id.as_str());
-                        Some(
-                            div()
-                                .w_full()
-                                .px_3()
-                                .child(credential_card::render_card(
-                                    cred,
-                                    ix,
-                                    is_selected,
-                                    is_pinned,
-                                    wide,
-                                    compact,
-                                    just_copied,
-                                    !page.hidden_in_simple.contains(&cred.id),
-                                    page.saving_list_change,
-                                    page.logging_in_id.as_deref(),
-                                    &weak,
-                                    cx,
-                                ))
-                                .into_any_element(),
-                        )
-                    })
-                    .collect()
-            },
-        )
-        .track_scroll(&self.list_scroll)
-        .w_full()
-        .flex_1()
-        .min_h_0();
+                let weak = entity.downgrade();
+                range.map(|ix| page.render_connection(ix, wide, show_group, cx, &weak)).collect()
+            }).track_scroll(&self.list_scroll).w_full().flex_1().min_h_0().into_any_element()
+        };
 
-        // 列表容器（搜索/批量栏下的卡片区域）；
-        // relative 锚定滚动条 overlay（ScrollbarLayer 为 absolute inset_0 叠加层）
-        let list_area = v_flex()
+        // 表头和列表共用一张表，滚动条只覆盖连接行。
+        let table_body = v_flex()
             .flex_1()
             .min_h_0()
             .min_w_0()
             .relative()
             .vertical_scrollbar(&self.list_scroll)
-            .when(selected_count > 0, |this| this.pb(px(64.)))
-            .when(selected_count == 0, |this| this.pb_3())
             .when(count > 0, |this| this.child(list))
-            .when(count == 0, |this| {
+            .when(show_onboarding, |this| this.child(
+                div().relative().flex_1().min_h_0().child(self.render_first_run(cx)),
+            ))
+            .when(count == 0 && !show_onboarding, |this| {
                 this.child(
                     v_flex()
                         .flex_1()
@@ -2642,7 +2205,7 @@ impl Render for MainPage {
                                 .text_size(px(super::tokens::TS_BASE))
                                 .text_color(cx.theme().muted_foreground)
                                 .child(if empty_all && self.has_archived_connections {
-                                    t("所有连接均已归档，可在「分组管理」恢复。").to_string()
+                                    t("所有连接均已归档，可在侧边栏的「已归档」恢复。").to_string()
                                 } else if empty_all {
                                     t("暂无凭据\n按 Ctrl+N 新增，或从 SAP 配置导入").to_string()
                                 } else if is_searching {
@@ -2669,9 +2232,6 @@ impl Render for MainPage {
                             )
                         }),
                 )
-            })
-            .when(selected_count > 0, |this| {
-                this.child(self.render_batch_bar(cx))
             });
 
         let toolbar = h_flex()
@@ -2681,14 +2241,21 @@ impl Render for MainPage {
             .px_4()
             .pt_4()
             .pb_2()
-            .child(div().flex_1().min_w_0().truncate()
-                .font_weight(FontWeight::SEMIBOLD).text_size(px(tokens::TS_XL))
-                .child(t("连接列表")))
-            .when(filter_active && wide, |row| row.child(
-                div().text_size(px(tokens::TS_BASE)).text_color(cx.theme().muted_foreground)
-                    .child(tf("{shown} / {total} 条", &[&count.to_string(), &self.credentials.len().to_string()])),
-            ))
-            .child(Button::new("discover-connection").ghost()
+            .when(!sidebar, |row| row.child(Button::new("toggle-group-sidebar").ghost().small()
+                .debug_selector(|| "toggle-group-sidebar".into())
+                .icon(IconName::PanelLeft).label(t("分组")).tooltip(t("展开分组"))
+                .on_click(cx.listener(|page, _, window, cx| {
+                    page.sidebar_open = !page.sidebar_open;
+                    page.focus_handle.focus(window, cx);
+                    cx.notify();
+                }))))
+            .child(h_flex().flex_1().min_w_0().gap_2()
+                .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(tokens::TS_XXL)).child(self.current_group_label()))
+                .when(wide, |title| title.child(div().flex_none().text_size(px(tokens::TS_BASE))
+                    .text_color(tokens::text_secondary(cx))
+                    .child(tf("{n} 条连接", &[&count.to_string()])))))
+            .child(Button::new("discover-connection").secondary()
                 .icon(IconName::Monitor).tooltip(t("从本机获取"))
                 .when(wide, |button| button.label(t("从本机获取")))
                 .on_click(|_, window, cx| super::request_discovery(window, cx)))
@@ -2720,12 +2287,14 @@ impl Render for MainPage {
             })
             .child(self.render_sort_select(cx));
 
+        let environment_row = h_flex().px_4().pb_2().child(self.render_environment_filter(
+            window.viewport_size().width >= px(if sidebar { 800. } else { 610. }), cx));
+
         let list_header = h_flex()
+            .debug_selector(|| "connection-table-header".into())
             .items_center()
             .gap_3()
             .flex_none()
-            .mx_3()
-            .mt_2()
             .px_4()
             .py_2()
             .bg(cx.theme().table_head)
@@ -2742,10 +2311,12 @@ impl Render for MainPage {
                     .child(
                         gpui_kit::component::checkbox::Checkbox::new("worklist-check-all")
                             .accessibility_label(t("全选当前列表"))
+                            .disabled(count == 0)
                             .checked(count > 0 && selected_count == count)
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_select_all(cx))),
                     ),
             )
+            .child(div().w(px(credential_card::GRIP_WIDTH)).flex_none())
             .child(div().flex_1().min_w_0().truncate().child(t("业务系统")))
             .child(
                 div()
@@ -2763,6 +2334,8 @@ impl Render for MainPage {
                         .child(t("环境")),
                 )
             })
+            .when(show_group, |row| row.child(div().w(px(credential_card::GROUP_WIDTH))
+                .flex_none().truncate().child(t("所属分组"))))
             .child(
                 div()
                     .w(px(credential_card::ACTIONS_WIDTH))
@@ -2791,19 +2364,18 @@ impl Render for MainPage {
             .child(
                 v_flex()
                     .flex_none()
-                    .bg(cx.theme().popover)
-                    .border_b_1()
-                    .border_color(cx.theme().border)
                     .child(toolbar)
                     .child(filter_row)
-                    .when(!sidebar, |controls| controls.child(
-                        h_flex().px_4().pb_2().gap_2()
-                            .child(self.render_group_select(true, cx))
-                            .child(self.environment_menu(cx)),
-                    )),
+                    .child(environment_row),
             )
-            .when(count > 0, |content| content.child(list_header))
-            .child(list_area);
+            .child(v_flex().flex_1().min_h_0().min_w_0().relative()
+                .mx_4().mt_1().mb_3()
+                .when(selected_count > 0, |area| area.pb(px(64.)))
+                .child(v_flex().flex_1().min_h_0().min_w_0()
+                    .rounded(cx.theme().radius).border_1().border_color(cx.theme().border)
+                    .bg(cx.theme().popover)
+                    .child(list_header).child(table_body))
+                .when(selected_count > 0, |area| area.child(self.render_batch_bar(cx))));
 
         // 根：absolute().inset_0() 锚定到 mod.rs 的 relative wrapper——
         // Entity 边界处 flex_1/size_full 高度解析不可靠（卡片列表塌缩的
@@ -2816,8 +2388,14 @@ impl Render for MainPage {
             .bg(super::tokens::page_bg(cx))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
-            .when(sidebar, |root| root.child(self.render_sidebar(window, cx)))
+            .when(sidebar, |root| root.child(self.render_sidebar(false, cx)))
             .child(content)
+            .when(!sidebar && self.sidebar_open, |root| root.child(deferred(
+                div().absolute().inset_0().child(div().id("groups-overlay").absolute().inset_0()
+                    .bg(gpui_kit::black().opacity(0.3)).occlude()
+                    .on_click(cx.listener(|page, _, _, cx| { page.sidebar_open = false; cx.notify(); })))
+                    .child(div().absolute().left_0().top_0().bottom_0().child(self.render_sidebar(true, cx))),
+            ).with_priority(2)))
             // 删除凭据确认弹窗（不可逆操作，二次确认；确认后走 delete_credential + undo 通知）
             .when_some(self.pending_delete_cred_id.clone(), |root, cred_id| {
                 root.child(self.render_delete_confirm_dialog(cred_id, cx))
@@ -2879,13 +2457,12 @@ mod tests {
                 page.select_range("aa", 1, cx);
                 assert_eq!(page.selected_ids(), ["aa"]);
 
-                page.drill_to_group("project".into(), cx);
+                page.select_group(Some("project".into()), cx);
                 AppState::global(cx).store.lock().groups[0].archived = true;
                 page.refresh(cx);
                 assert_eq!(page.selected_group, None);
                 assert!(page.has_archived_connections);
                 assert!(page.filtered.iter().all(|&ix| page.credentials[ix].id != "bb"));
-                assert!(page.simple_visible.iter().all(|&ix| page.credentials[ix].id != "bb"));
 
                 AppState::global(cx).store.lock().groups[0].archived = false;
                 page.refresh(cx);
@@ -2911,165 +2488,6 @@ fn launch_connection(
         ));
     }
     sap_cmd::login_to_sap(store, master, id)
-}
-
-fn render_simple_row(
-    cred: &Credential,
-    selected: bool,
-    busy: bool,
-    launching: bool,
-    weak: &WeakEntity<MainPage>,
-    cx: &App,
-) -> AnyElement {
-    use gpui_kit::component::menu::ContextMenuExt as _;
-    let id = cred.id.clone();
-    let name = cred
-        .display_name
-        .clone()
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| cred.connection_id.clone());
-    let env = credential_card::env_label(&cred.environment).unwrap_or_else(|| t("未分类"));
-    let account = if cred.username.is_empty() {
-        t("待补全").into()
-    } else {
-        cred.username.clone()
-    };
-    let detail = format!(
-        "{}  ·  {} {}  ·  {}",
-        account,
-        t("集团"),
-        if cred.client.is_empty() {
-            "—"
-        } else {
-            &cred.client
-        },
-        language_label(&cred.language)
-    );
-    let needs_info = credential_card::login_disabled_hint(cred).is_some();
-    let (env_bg, env_fg) = tokens::env_soft_colors(&cred.environment, cx);
-    let secondary = cx.theme().secondary;
-    let foreground = tokens::text_secondary(cx);
-    h_flex()
-        .id(ElementId::Name(SharedString::from(format!(
-            "simple-row-{id}"
-        ))))
-        .debug_selector(|| "simple-connection-row".into())
-        .w_full()
-        .h(px(74.))
-        .px_4()
-        .gap_3()
-        .border_1()
-        .rounded(px(11.))
-        .border_color(if selected {
-            cx.theme().list_active_border
-        } else {
-            cx.theme().border
-        })
-        .when(selected, |row| row.bg(cx.theme().list_active))
-        .hover(move |row| row.bg(secondary.opacity(0.46)))
-        .on_click({
-            let weak = weak.clone();
-            let id = id.clone();
-            move |event, window, cx| {
-                if let Some(page) = weak.upgrade() {
-                    page.update(cx, |page, cx| {
-                        page.focus_handle.focus(window, cx);
-                        page.simple_selection = Some(id.clone());
-                        cx.notify();
-                        if event.click_count() == 2 {
-                            page.open_or_login(id.clone(), window, cx);
-                        }
-                    });
-                }
-            }
-        })
-        .context_menu({
-            let weak = weak.clone();
-            let id = id.clone();
-            move |menu, _, _| {
-                let weak = weak.clone();
-                let export = credential_card::config_export_item(id.clone());
-                let id = id.clone();
-                menu.item(
-                    PopupMenuItem::new(t("编辑登录信息")).on_click(move |_, window, cx| {
-                        if let Some(page) = weak.upgrade() {
-                            page.update(cx, |page, cx| page.open_edit(id.clone(), window, cx));
-                        }
-                    }),
-                ).item(export)
-            }
-        })
-        .child(
-            h_flex()
-                .size_10()
-                .flex_none()
-                .justify_center()
-                .rounded(px(10.))
-                .bg(env_bg)
-                .child(credential_card::system_avatar(cred, &name, px(20.), env_fg)),
-        )
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap_1()
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(px(15.))
-                                .child(name),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .rounded(px(4.))
-                                .px_1()
-                                .bg(env_bg)
-                                .text_color(env_fg)
-                                .text_size(px(11.))
-                                .child(env),
-                        ),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_color(foreground)
-                        .text_size(px(12.))
-                        .child(detail),
-                ),
-        )
-        .child(
-            Button::new(SharedString::from(format!("simple-login-{id}")))
-                .small()
-                .when(selected && !needs_info, |button| button.primary())
-                .when(!selected || needs_info, |button| button.outline())
-                .when(needs_info, |button| button.text_color(cx.theme().warning))
-                .icon(IconName::ArrowRight)
-                .disabled(busy)
-                .label(if launching {
-                    t("正在启动…")
-                } else if needs_info {
-                    t("补全")
-                } else {
-                    t("登录")
-                })
-                .on_click({
-                    let weak = weak.clone();
-                    move |_, window, cx| {
-                        cx.stop_propagation();
-                        if let Some(page) = weak.upgrade() {
-                            page.update(cx, |page, cx| page.open_or_login(id.clone(), window, cx));
-                        }
-                    }
-                }),
-        )
-        .into_any_element()
 }
 
 impl MainPage {
