@@ -153,6 +153,9 @@ fn en_lookup(key: &'static str) -> &'static str {
         "在精简模式显示" => "Show in simple mode",
         "选择要显示的连接" => "Choose which connections to show",
         "精简模式没有可见连接" => "No connections are shown in simple mode",
+        "备份与恢复" => "Backup and Restore",
+        "导入个人备份" => "Import Personal Backup",
+        "添加连接" => "Add Connection",
         "启动时自动解锁" => "Unlock Automatically on Startup",
         "使用当前 Windows 账号保护解锁信息。手动锁定后仍需输入主密码。" => "Your Windows account protects the unlock information. Manual lock still requires the master password.",
         "已开启自动解锁，下次启动生效。" => "Automatic unlock is enabled for the next launch.",
@@ -161,7 +164,9 @@ fn en_lookup(key: &'static str) -> &'static str {
         "自动解锁失败" => "Automatic Unlock Failed",
         "当前 Windows 用户无法使用保存的解锁信息。" => "The saved unlock information cannot be used by the current Windows user.",
         "请使用主密码解锁，再到设置中重新开启自动解锁。" => "Unlock with the master password, then turn automatic unlock off and on again in Settings.",
-        "个人备份与旧格式" => "Personal backups and legacy formats",
+        "暂不能检查连接更新" => "Cannot Check Connection Updates Yet",
+        "连接清单地址有未保存的修改。" => "The connection list address has unsaved changes.",
+        "请先保存地址，再检查更新。" => "Save the address before checking for updates.",
         "切换模式失败" => "Could not switch modes",
         "切换精简模式" => "Switch to simple mode",
         "切换完全模式" => "Switch to full mode",
@@ -220,13 +225,11 @@ fn en_lookup(key: &'static str) -> &'static str {
         "从 SAP 配置导入" => "Import from SAP Config",
         "导出凭据…" => "Export Credentials…",
         "导出凭据" => "Export Credentials",
-        "命令面板 (Ctrl+K)" => "Command Palette (Ctrl+K)",
 
         // === 面板标题 ===
         "新增凭据" => "New Credential",
         "编辑凭据" => "Edit Credential",
         "分组管理" => "Group Manager",
-        "命令面板" => "Command Palette",
         "返回主界面" => "Back to Main",
         "返回主界面 (Esc)" => "Back to Main (Esc)",
 
@@ -351,8 +354,8 @@ fn en_lookup(key: &'static str) -> &'static str {
         "归档分组「{name}」及其中的 {count} 个连接？" => {
             "Archive group “{name}” and its {count} connections?"
         }
-        "归档后，这些连接会从完全模式、精简模式、快速登录、命令面板、收藏和最近登录中收起。可在「分组管理」恢复。" => {
-            "These connections will be hidden from Full Mode, Compact Mode, Quick Login, the Command Palette, Favorites, and Recent Logins. You can restore the group in Group Management."
+        "归档后，这些连接会从完全模式、精简模式、快速登录、收藏和最近登录中收起。可在「分组管理」恢复。" => {
+            "These connections will be hidden from Full Mode, Compact Mode, Quick Login, Favorites, and Recent Logins. You can restore the group in Group Management."
         }
         "所有连接均已归档，可在「分组管理」恢复。" => {
             "All connections are archived. You can restore them in Group Management."
@@ -627,7 +630,6 @@ fn en_lookup(key: &'static str) -> &'static str {
         "检查连接更新" => "Check for connection updates",
         "尚未设置连接清单地址" => "No connection list configured",
         "请在设置的连接更新区域填写事业部清单地址。" => "Enter your division's list address in Settings under Connection updates.",
-        "保存后可在主菜单检查连接更新。" => "After saving, you can check for updates from the main menu.",
         "正在检查连接更新…" => "Checking for connection updates…",
         "连接清单没有更新。" => "The connection list has no updates.",
         "连接更新检查失败" => "Connection update check failed",

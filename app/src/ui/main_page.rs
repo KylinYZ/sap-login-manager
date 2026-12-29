@@ -709,7 +709,7 @@ impl MainPage {
 
     /// 登录 SAP（后台线程执行 sapshcut）
     ///
-    /// 统一登录可用性守卫：双击卡片 / Enter / 命令面板等入口共用本函数，
+    /// 统一登录可用性守卫：双击卡片 / Enter / 快速登录等入口共用本函数，
     /// 信息缺失的凭据在此兜底拦截（右键菜单与悬停按钮此前各自 disabled，
     /// 双击等路径曾绕过校验直接发起登录）
     pub fn login(&mut self, cred_id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -1641,12 +1641,12 @@ impl MainPage {
     ///
     /// 结构：顶部固定项（全部/收藏）+ 系统分组分区 + 自定义分组分区，
     /// 分区头可点击折叠（状态存 MainPage，会话内记忆）；每项带数量徽标。
-    /// 不放「管理分组」入口（管理走活动栏）。触发器 flex_1 与搜索框等宽；
+    /// 宽窗的管理入口位于侧栏，窄窗将入口放入此弹层。触发器 flex_1 与搜索框等宽；
     /// 弹层 TopLeft 向下展开，顶端低于分组行（同 Tauri 版）。
     /// 弹层宽度跟随触发器：容器 on_prepaint 实测宽度存 group_pop_width
     /// （每帧更新、不 notify 防循环），content 闭包读取后设 panel 宽
     /// （同 gpui-kit Select 的 menu_width=Auto 机制），下限 220px 兜底。
-    fn render_group_select(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn render_group_select(&self, show_manage: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
         let trigger_watcher = cx.entity();
         let weak = cx.entity().downgrade();
 
@@ -1940,6 +1940,15 @@ impl MainPage {
                             }
                         }
 
+                        if show_manage {
+                            let pop = pop_state.clone();
+                            panel = panel.child(Button::new("group-menu-manage")
+                                .ghost().label(t("管理分组"))
+                                .on_click(move |_, window, cx| {
+                                    pop.update(cx, |state, cx| state.dismiss(window, cx));
+                                    super::request_open_group_manager(window, cx);
+                                }));
+                        }
                         // 外层锚容器：不滚动，承载滚动条 overlay（inset_0 = 可视区）
                         v_flex()
                             .relative()
@@ -2013,7 +2022,7 @@ impl MainPage {
             );
         }
         sidebar
-            .child(div().mt_3().flex_none().w_full().flex().child(self.render_group_select(cx)))
+            .child(div().mt_3().flex_none().w_full().flex().child(self.render_group_select(false, cx)))
             .child(Button::new("sidebar-manage-groups").ghost().icon(IconName::FolderInput)
                 .label(t("管理分组"))
                 .on_click(|_, window, cx| super::request_open_group_manager(window, cx)))
@@ -2459,7 +2468,7 @@ impl MainPage {
 
 impl MainPage {
     /// 全局快捷键
-    /// - Ctrl+N 新增凭据 / Ctrl+F 聚焦搜索 / Ctrl+L 锁定 / Ctrl+K 命令面板
+    /// - Ctrl+N 新增凭据 / Ctrl+F 聚焦搜索 / Ctrl+L 锁定 / Ctrl+K 快速登录
     /// - Enter 登录唯一选中项 / ArrowUp·Down 上下移动选中
     /// - 搜索框有内容时（is_searching）不拦截 Enter/Arrow，避免与输入冲突
     fn handle_key_down(
@@ -2481,7 +2490,7 @@ impl MainPage {
             crate::ui::open_credential_panel(None, window, cx);
         } else if mods.control && key == "k" {
             cx.stop_propagation();
-            cx.dispatch_action(&crate::ui::OpenCommandPalette);
+            cx.dispatch_action(&crate::ui::OpenQuickLogin);
         } else if !simple && mods.control && key == "f" {
             cx.stop_propagation();
             let input = self.search_input.clone();
@@ -2789,7 +2798,7 @@ impl Render for MainPage {
                     .child(filter_row)
                     .when(!sidebar, |controls| controls.child(
                         h_flex().px_4().pb_2().gap_2()
-                            .child(self.render_group_select(cx))
+                            .child(self.render_group_select(true, cx))
                             .child(self.environment_menu(cx)),
                     )),
             )

@@ -976,7 +976,18 @@ impl Render for SettingsPage {
                     .child(Input::new(&self.connection_config_url).text_size(px(TS_MD)))
                     .child(div().text_size(px(TS_BASE)).text_color(cx.theme().muted_foreground)
                         .child(t("保存后自动检查。留空并保存可关闭订阅。")))
-                    .child(h_flex().justify_end().child(Button::new("save-connection-config-url")
+                    .child(h_flex().flex_wrap().justify_end().gap_2()
+                        .child(Button::new("check-connection-config-url")
+                            .outline().label(t("检查连接更新"))
+                            .on_click(cx.listener(|page, _, window, cx| {
+                                if page.connection_config_url.read(cx).value().trim() != page.saved_connection_config_url {
+                                    super::show_operation_error(window, cx, t("暂不能检查连接更新"),
+                                        t("连接清单地址有未保存的修改。").into(), t("请先保存地址，再检查更新。"));
+                                } else if let Some(app) = AppState::global(cx).weak_app.as_ref().and_then(WeakEntity::upgrade) {
+                                    app.update(cx, |app, cx| app.check_connection_updates(true, window, cx));
+                                }
+                            })))
+                        .child(Button::new("save-connection-config-url")
                         .outline().label(t("保存"))
                         .on_click(cx.listener(|page, _, window, cx| page.save_connection_config_url(window, cx)))))
                     .into_any_element()], cx),

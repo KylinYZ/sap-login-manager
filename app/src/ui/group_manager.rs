@@ -572,7 +572,7 @@ fn open_archive_group_dialog(
                         .gap_2()
                         .child(div().child(summary.clone()))
                         .child(div().text_color(cx.theme().muted_foreground).child(t(
-                            "归档后，这些连接会从完全模式、精简模式、快速登录、命令面板、收藏和最近登录中收起。可在「分组管理」恢复。",
+                            "归档后，这些连接会从完全模式、精简模式、快速登录、收藏和最近登录中收起。可在「分组管理」恢复。",
                         ))),
                 )
             })

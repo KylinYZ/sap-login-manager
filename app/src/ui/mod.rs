@@ -2,7 +2,6 @@
 //!
 //! 根视图：解锁页 / 主界面路由 + 顶栏 + Dialog / Notification 层
 
-pub mod command_palette;
 pub mod cred_filter;
 pub mod credential_card;
 pub mod credential_form;
@@ -68,8 +67,8 @@ actions!(
         LockApp,
         /// 关于
         ShowAbout,
-        /// 命令面板（Ctrl+K）
-        OpenCommandPalette,
+        /// 快速登录（Ctrl+K）
+        OpenQuickLogin,
         /// 打开脚本库（P4：左侧活动栏入口，管理 SAP GUI 脚本）
         OpenScriptLibrary
     ]
@@ -105,24 +104,6 @@ pub(crate) fn request_drill_to_group(group_id: String, cx: &mut App) {
             app.close_panel_impl(cx);
             if let Some(page) = app.main_page.clone() {
                 page.update(cx, |page, cx| page.drill_to_group(group_id, cx));
-            }
-        });
-    }
-}
-
-/// 关闭面板宿主中的命令面板（Esc / 登录后）
-///
-/// 面板宿主上 `window.close_dialog` 是 no-op（同 sap_import.rs:467 记录的
-/// 坑），必须经根视图 close_panel_impl，仅关闭当前命令面板。
-pub(crate) fn request_close_command_palette(cx: &mut App) {
-    if let Some(app) = AppState::global(cx)
-        .weak_app
-        .clone()
-        .and_then(|w| w.upgrade())
-    {
-        app.update(cx, |app, cx| {
-            if app.active_panel.is_some() {
-                app.close_panel_impl(cx);
             }
         });
     }
@@ -241,7 +222,7 @@ pub struct SapApp {
     active_panel: Option<AnyView>,
     /// 面板标题（用于面板标题栏）
     panel_title: Option<String>,
-    /// 面板种类（活动栏按钮激活高亮用："add"/"groups"/"import"/"export"/"settings"/"cmd"/"about"）
+    /// 面板种类（活动栏按钮激活高亮用："add"/"groups"/"import"/"export"/"settings"/"about"）
     panel_kind: Option<&'static str>,
     /// 系统深浅色变化订阅（theme=system 时跟随系统切换，需保活防取消）
     _appearance_sub: Subscription,
@@ -536,19 +517,19 @@ impl SapApp {
                     ViewMode::Full => (ViewMode::Simple, t("精简模式"), IconName::List),
                     ViewMode::Simple => (ViewMode::Full, t("完全模式"), IconName::LayoutGrid),
                 };
-                row.when(roomy, |row| {
-                    row.child(
-                        Button::new("title-quick-login")
-                            .ghost()
-                            .icon(IconName::Zap)
-                            .label(t("快速登录"))
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                if let Some(page) = &app.main_page {
-                                    quick_login::open(page.downgrade(), window, cx);
-                                }
-                            })),
-                    )
-                })
+                row.child(
+                    Button::new("title-quick-login")
+                        .debug_selector(|| "title-quick-login".into())
+                        .ghost()
+                        .small()
+                        .icon(IconName::Zap)
+                        .tooltip(t("快速登录"))
+                        .accessibility_label(t("快速登录"))
+                        .when(roomy, |button| button.label(t("快速登录")))
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            app.open_quick_login(&OpenQuickLogin, window, cx);
+                        })),
+                )
                 .child(
                     Button::new("title-settings")
                         .ghost()
@@ -645,7 +626,7 @@ impl SapApp {
             if manual {
                 show_operation_error(window, cx, t("尚未设置连接清单地址"),
                     t("请在设置的连接更新区域填写事业部清单地址。").to_owned(),
-                    t("保存后可在主菜单检查连接更新。"));
+                    t("请先保存地址，再检查更新。"));
             }
             return;
         };
@@ -671,7 +652,7 @@ impl SapApp {
                 match result {
                     Ok((file, rows)) if rows.iter().any(|row| row.status.has_pending_update()) => {
                         app.connection_update = Some((url, file));
-                        if manual && app.active_panel.is_none() && !window.has_active_dialog(cx) {
+                        if manual && !window.has_active_dialog(cx) {
                             app.open_connection_update(window, cx);
                         }
                     }
@@ -832,20 +813,10 @@ impl SapApp {
         self.open_panel(t("关于"), "about", panel.into(), window, cx);
     }
 
-    /// 命令面板（Ctrl+K）
-    pub(crate) fn open_command_palette(
-        &mut self,
-        _: &OpenCommandPalette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(main_page) = self.main_page.clone() else {
-            return;
-        };
-        let palette = cx.new(|cx| {
-            command_palette::CommandPalette::new(main_page.downgrade(), window, cx)
-        });
-        self.open_panel(t("命令面板"), "cmd", palette.into(), window, cx);
+    fn open_quick_login(&mut self, _: &OpenQuickLogin, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(page) = self.main_page.as_ref() {
+            quick_login::open(page.downgrade(), window, cx);
+        }
     }
 
     /// 打开右侧面板（替代弹窗）：存储 AnyView + 标题 + 种类（活动栏高亮）
@@ -927,11 +898,11 @@ impl SapApp {
     /// 不在任何输入框时，直接敲字母/数字/空格即写入搜索框并执行搜索——首字符
     /// 经此劫持（焦点自动落入搜索框），后续字符由 Input 正常接收。面板态不
     /// 劫持（v1.5.7 回退：面板页任务单一，打字劫持会误触跳走丢失上下文；
-    /// 全局搜索语义归还 Ctrl+K 命令面板）。
+    /// 全局搜索语义归还 Ctrl+K 快速登录）。
     ///
     /// 边界：
     /// - 锁定态不劫持（lock() 已清 main_page）；面板态不劫持（上方判断）
-    /// - 焦点在任何输入框（搜索框/凭据表单/命令面板/解锁页密码框等）
+    /// - 焦点在任何输入框（搜索框/凭据表单/解锁页密码框等）
     ///   时不劫持：文本经 InputHandler 提交而非 key_down 冒泡，这里再写
     ///   会双写——focused_input 覆盖 Input/Textarea/Editor/Otp 全部形态
     /// - 仅劫持字母/数字/空格：数字行上排符号无法从 keystroke 还原
@@ -1055,7 +1026,7 @@ impl SapApp {
         let title = if source == ImportSource::Bat {
             t("导入 BAT 脚本")
         } else {
-            t("个人备份与旧格式")
+            t("导入个人备份")
         };
         self.open_panel(title, "legacy-import", page.into(), window, cx);
     }
@@ -1087,94 +1058,45 @@ impl SapApp {
     fn workspace_menu(&self, mode: ViewMode, cx: &Context<Self>) -> impl IntoElement + use<> {
         let app = cx.entity().downgrade();
         Button::new("workspace-more")
+            .debug_selector(|| "workspace-more".into())
             .small()
             .ghost()
             .label("⋯")
             .tooltip(t("更多操作"))
-            .dropdown_menu(move |menu, window, _| {
+            .dropdown_menu(move |menu, window, cx| {
                 let height = (window.viewport_size().height - px(65.)).max(px(75.));
-                let menu = menu
-                    .max_h(height)
-                    .scrollable(true)
-                    .item(app_item(&app, t("手动添加"), |app, window, cx| {
-                        app.open_credential_inplace(None, window, cx)
-                    }))
-                    .item(app_item(
-                        &app,
-                        t("从本机 SAP GUI 获取"),
-                        |app, window, cx| app.open_sap_import(&ImportFromSap, window, cx),
-                    ))
-                    .item(
-                        PopupMenuItem::new(t("导入连接配置"))
-                            .on_click(|_, window, cx| sapconfig_page::pick_and_open(window, cx)),
-                    );
-                #[cfg(windows)]
-                let menu = menu.item(app_item(&app, t("检查连接更新"), |app, window, cx| {
-                    app.check_connection_updates(true, window, cx);
-                }));
-                #[cfg(windows)]
-                let menu = menu.item(
-                    PopupMenuItem::new(t("导入快捷方式"))
-                        .on_click(|_, window, cx| import_windows_shortcut(window, cx)),
-                );
-                let menu = menu
-                    .item(app_item(&app, t("导入 BAT 脚本"), |app, window, cx| {
-                        app.open_legacy_import(ImportSource::Bat, window, cx)
-                    }))
-                    .separator()
-                    .item(app_item(
-                        &app,
-                        if mode == ViewMode::Simple {
-                            t("切换完全模式")
-                        } else {
-                            t("切换精简模式")
-                        },
-                        move |app, window, cx| {
-                            app.set_mode(
-                                if mode == ViewMode::Simple {
-                                    ViewMode::Full
-                                } else {
-                                    ViewMode::Simple
-                                },
-                                window,
-                                cx,
-                            )
-                        },
-                    ))
-                    .item(app_item(&app, t("设置"), |app, window, cx| {
-                        app.open_settings(&OpenSettings, window, cx)
-                    }));
-                let menu = if mode == ViewMode::Full {
-                    let menu = menu
-                        .separator()
-                        .item(app_item(&app, t("管理分组"), |app, window, cx| {
-                            app.open_group_manager(&OpenGroupManager, window, cx)
+                let add = app.clone();
+                let backup = app.clone();
+                let menu = menu.max_h(height).scrollable(true)
+                    .submenu(t("添加连接"), window, cx, move |menu, _, _| {
+                        let menu = menu
+                            .item(app_item(&add, t("手动添加"), |app, window, cx| {
+                                app.open_credential_inplace(None, window, cx)
+                            }))
+                            .item(app_item(&add, t("从本机 SAP GUI 获取"), |app, window, cx| {
+                                app.open_sap_import(&ImportFromSap, window, cx)
+                            }))
+                            .item(PopupMenuItem::new(t("导入连接配置"))
+                                .on_click(|_, window, cx| sapconfig_page::pick_and_open(window, cx)));
+                        #[cfg(windows)]
+                        let menu = menu.item(PopupMenuItem::new(t("导入快捷方式"))
+                            .on_click(|_, window, cx| import_windows_shortcut(window, cx)));
+                        menu.item(app_item(&add, t("导入 BAT 脚本"), |app, window, cx| {
+                            app.open_legacy_import(ImportSource::Bat, window, cx)
                         }))
-                        .item(app_item(&app, t("命令面板"), |app, window, cx| {
-                            app.open_command_palette(&OpenCommandPalette, window, cx)
+                    })
+                    .submenu(t("备份与恢复"), window, cx, move |menu, _, _| {
+                        menu.item(app_item(&backup, t("导入个人备份"), |app, window, cx| {
+                            app.open_legacy_import(ImportSource::Backup, window, cx)
                         }))
-                        .item(app_item(&app, t("快速登录"), |app, window, cx| {
-                            if let Some(page) = app.main_page.as_ref() {
-                                quick_login::open(page.downgrade(), window, cx);
-                            }
-                        }))
-                        .item(app_item(
-                            &app,
-                            t("个人备份与旧格式"),
-                            |app, window, cx| {
-                                app.open_legacy_import(ImportSource::Backup, window, cx)
-                            },
-                        ))
-                        .item(app_item(&app, t("导出凭据"), |app, window, cx| {
+                        .item(app_item(&backup, t("导出凭据"), |app, window, cx| {
                             app.open_export(&ExportCredentials, window, cx)
-                        }));
-                    if FEATURE_SCRIPT_LIBRARY {
-                        menu.item(app_item(&app, t("脚本库"), |app, window, cx| {
-                            app.open_script_library(&OpenScriptLibrary, window, cx)
                         }))
-                    } else {
-                        menu
-                    }
+                    });
+                let menu = if FEATURE_SCRIPT_LIBRARY && mode == ViewMode::Full {
+                    menu.item(app_item(&app, t("脚本库"), |app, window, cx| {
+                        app.open_script_library(&OpenScriptLibrary, window, cx)
+                    }))
                 } else {
                     menu
                 };
@@ -1350,22 +1272,16 @@ impl Render for SapApp {
             .inset_0()
             .items_stretch()
             .track_focus(&self.focus_handle)
-            // Esc 返回主界面（2026-09-29 标题条合一配套）：面板打开时 Esc 关面板。
-            // 不冲突性：弹窗/弹层打开时 Esc 由 gpui-kit Dialog/Popover 宿主消费、
-            // 不会冒泡到这里；命令面板与凭据表单自带 Esc 处理并 stop_propagation。
-            // 面板态 Ctrl+F 转投命令面板（v1.5.3 设计，v1.5.7 搜索回退后恢复）：
-            // 搜索框仅凭据页渲染（MainPage 未挂载时其 Ctrl+F 处理器不触发），
-            // 全局搜索语义由 Ctrl+K 命令面板承担（全字段模糊 + Enter 直接登录）。
-            // 主界面态打字即搜（type_to_search，仅凭据页生效）
+            // 面板中的 Ctrl+F 与 Ctrl+K 共用快速登录弹窗。
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" && this.active_panel.is_some() {
                     this.request_close_panel(window, cx);
                 } else if event.keystroke.modifiers.control
-                    && event.keystroke.key == "f"
-                    && this.active_panel.is_some()
+                    && (event.keystroke.key == "k"
+                        || (event.keystroke.key == "f" && this.active_panel.is_some()))
                 {
                     cx.stop_propagation();
-                    cx.dispatch_action(&OpenCommandPalette);
+                    this.open_quick_login(&OpenQuickLogin, window, cx);
                 } else {
                     this.type_to_search(event, window, cx);
                 }
@@ -1376,7 +1292,7 @@ impl Render for SapApp {
             .on_action(cx.listener(Self::open_group_manager))
             .on_action(cx.listener(Self::lock_app_action))
             .on_action(cx.listener(Self::show_about))
-            .on_action(cx.listener(Self::open_command_palette))
+            .on_action(cx.listener(Self::open_quick_login))
             .on_action(cx.listener(Self::open_script_library))
             .bg(cx.theme().popover);
 
@@ -1572,6 +1488,10 @@ mod smoke_tests {
                 let row = cx.debug_bounds("full-connection-row").expect("full row painted");
                 let actions = cx.debug_bounds("full-connection-actions").expect("actions painted");
                 let sidebar = cx.debug_bounds("connections-sidebar");
+                let quick_login = cx.debug_bounds("title-quick-login").expect("quick login painted");
+                let more = cx.debug_bounds("workspace-more").expect("workspace menu painted");
+                assert!(quick_login.left() >= px(0.));
+                assert!(quick_login.right() <= more.left());
                 assert_eq!(sidebar.is_some(), width >= super::main_page::SIDEBAR_AT);
                 if let Some(sidebar) = sidebar {
                     assert_eq!(sidebar.size.width, px(super::main_page::SIDEBAR_WIDTH));

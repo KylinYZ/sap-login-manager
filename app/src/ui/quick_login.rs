@@ -17,7 +17,6 @@ use sap_backend::StoreData;
 use crate::state::AppState;
 
 use super::{
-    command_palette::{modifiers_block_navigation, search_score},
     cred_filter::{archived_group_ids, is_archived_connection},
     credential_card,
     i18n::{t, tf},
@@ -47,6 +46,8 @@ struct Connection {
     connection_id: String,
     environment: String,
     account_fields: [String; 3],
+    group_name: String,
+    description: String,
     account: String,
     needs_info: bool,
 }
@@ -57,6 +58,8 @@ struct ConnectionSnapshot {
     connection_id: String,
     environment: String,
     account_fields: [String; 3],
+    group_name: String,
+    description: String,
     needs_info: bool,
     order: (bool, bool, u32, Option<chrono::DateTime<chrono::Utc>>),
 }
@@ -98,6 +101,11 @@ fn load_connections(store: &Mutex<StoreData>) -> Result<Vec<Connection>, String>
                     item.client.clone(),
                     item.username.clone(),
                 ],
+                group_name: item.group_id.as_deref()
+                    .and_then(|id| store.groups.iter().find(|group| group.id == id))
+                    .map(super::cred_filter::group_display_name)
+                    .unwrap_or_default(),
+                description: item.description.clone(),
                 needs_info: credential_card::login_disabled_hint(item).is_some(),
                 order: (
                     pinned.contains(item.id.as_str()),
@@ -126,11 +134,68 @@ fn load_connections(store: &Mutex<StoreData>) -> Result<Vec<Connection>, String>
                 connection_id: snapshot.connection_id,
                 environment: snapshot.environment,
                 account_fields: snapshot.account_fields,
+                group_name: snapshot.group_name,
+                description: snapshot.description,
                 account,
                 needs_info: snapshot.needs_info,
             }
         })
         .collect())
+}
+
+/// 子序列模糊匹配评分（None = 不匹配，分数越高越好）
+/// 打分：文本开头命中 +16，词首（分隔符后）+10，连续命中 +8，基础 +1；越靠前额外微加分
+fn fuzzy_score(query: &[char], text: &str) -> Option<i64> {
+    if query.is_empty() {
+        return Some(0);
+    }
+
+    let mut chars = text.chars().enumerate();
+    let mut score: i64 = 0;
+    let mut prev_char = None;
+    let mut prev_match = None;
+
+    for qc in query {
+        let (j, ch) = chars.find(|&(_, ch)| {
+            if ch.eq_ignore_ascii_case(qc) {
+                return true;
+            }
+            prev_char = Some(ch);
+            false
+        })?;
+        score += 1;
+        if j == 0 {
+            score += 16;
+        } else if matches!(prev_char, Some(' ' | '-' | '_' | '/' | '.')) {
+            score += 10;
+        }
+        if let Some(p) = prev_match {
+            if j == p + 1 {
+                score += 8;
+            }
+        } else {
+            // 首个字符命中位置越靠前越好
+            score += 1 + chars.clone().take(19).count() as i64;
+        }
+        prev_match = Some(j);
+        prev_char = Some(ch);
+    }
+    Some(score)
+}
+
+/// 每个词取各字段中的最高分，所有词均命中才保留。显示名放在首位，权重略高。
+fn search_score(terms: &[Vec<char>], fields: &[&str]) -> Option<i64> {
+    terms.iter().try_fold(0, |total, term| {
+        let best = fields
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| !field.is_empty())
+            .filter_map(|(i, field)| {
+                fuzzy_score(term, field).map(|s| s + if i == 0 { 4 } else { 0 })
+            })
+            .max()?;
+        Some(total + best)
+    })
 }
 
 fn matching_connections(connections: &[Connection], terms: &[Vec<char>]) -> Vec<usize> {
@@ -148,6 +213,8 @@ fn matching_connections(connections: &[Connection], terms: &[Vec<char>]) -> Vec<
                 system.as_str(),
                 client.as_str(),
                 username.as_str(),
+                item.group_name.as_str(),
+                item.description.as_str(),
                 item.environment.as_str(),
                 credential_card::env_label(&item.environment).unwrap_or_else(|| t("未分类")),
             ];
@@ -263,7 +330,7 @@ impl QuickLogin {
             let mods = event.keystroke.modifiers;
             if window.window_handle().window_id() != popup
                 || !matches!(key, "escape" | "enter" | "up" | "down")
-                || modifiers_block_navigation(mods.control, mods.alt, mods.platform, mods.shift)
+                || (mods.control || mods.alt || mods.platform || mods.shift)
                 || window.has_active_dialog(cx)
             {
                 return;
@@ -701,8 +768,20 @@ mod tests {
             client: "800".into(),
             username: "DEMO_USER".into(),
             environment: "production".into(),
+            group_id: Some("finance-team".into()),
+            description: "月结验证".into(),
             ..Default::default()
         };
+        store.groups.push(Group {
+            id: "finance-team".into(),
+            group_name: "共享服务".into(),
+            entries: Vec::new(),
+            is_system: false,
+            is_default: false,
+            archived: false,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        });
         let mut other_client = financial.clone();
         other_client.id = "other-client".into();
         other_client.client = "100".into();
@@ -730,6 +809,7 @@ mod tests {
             ["pinned-financial", "financial"]
         );
         assert!(ids_for("财务 999").is_empty());
+        assert_eq!(ids_for("共享 月结 800"), ["pinned-financial", "financial"]);
     }
 
     #[test]
@@ -763,6 +843,8 @@ mod tests {
                         account: "DEV · 100 · DEMO_USER".into(),
                         account_fields: ["DEV".into(), "100".into(), "DEMO_USER".into()],
                         environment: "development".into(),
+                        group_name: String::new(),
+                        description: String::new(),
                         needs_info: true,
                     }],
                     window,
